@@ -26,6 +26,15 @@ export class ConversationsRepo {
     return row;
   }
 
+  /** Read-only list for the admin API, most-recent activity first. */
+  async listRecent(limit = 50): Promise<Conversation[]> {
+    return this.db
+      .select()
+      .from(conversations)
+      .orderBy(desc(conversations.lastInboundAt))
+      .limit(Math.min(Math.max(limit, 1), 200));
+  }
+
   async mostRecentByLastInbound(): Promise<Conversation | null> {
     const [row] = await this.db
       .select()

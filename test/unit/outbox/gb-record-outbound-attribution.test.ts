@@ -58,3 +58,46 @@ describe('gb_record_outbound sender attribution', () => {
     );
   });
 });
+
+describe('gb_record_outbound multi-agent attribution (M1, via registry)', () => {
+  // Minimal fake registry: chat id -> { agentEmail, active }.
+  const registry = (map: Record<string, { agentEmail: string; active: boolean }>) =>
+    ({ findByChatId: async (chatId: string) => map[String(chatId)] }) as unknown as GbRecordOutboundDeps['agents'];
+
+  const buildWithAgents = (map: Record<string, { agentEmail: string; active: boolean }>) =>
+    build({ agents: registry(map) });
+
+  it("attributes each agent's reply to their own registered email", async () => {
+    const map = {
+      '201': { agentEmail: 'alice@hw.com', active: true },
+      '202': { agentEmail: 'bob@hw.com', active: true },
+    };
+
+    const a = buildWithAgents(map);
+    await a.handler(job('201'));
+    expect((a.gb.records.at(-1)!.req as { agentEmail?: string }).agentEmail).toBe('alice@hw.com');
+
+    const b = buildWithAgents(map);
+    await b.handler(job('202'));
+    expect((b.gb.records.at(-1)!.req as { agentEmail?: string }).agentEmail).toBe('bob@hw.com');
+  });
+
+  it('records anonymously for an unknown chat even when a registry is present', async () => {
+    const { gb, handler } = buildWithAgents({ '201': { agentEmail: 'alice@hw.com', active: true } });
+    await handler(job('999')); // not in registry, not the primary agent chat
+    expect((gb.records.at(-1)!.req as { agentEmail?: string }).agentEmail).toBeUndefined();
+  });
+
+  it('records anonymously for an INACTIVE registered agent', async () => {
+    const { gb, handler } = buildWithAgents({ '201': { agentEmail: 'alice@hw.com', active: false } });
+    await handler(job('201'));
+    expect((gb.records.at(-1)!.req as { agentEmail?: string }).agentEmail).toBeUndefined();
+  });
+
+  it('falls back to the primary email when the primary chat is not yet in the registry', async () => {
+    // Registry has someone else; the reply is from the primary agent chat (AGENT) which is absent.
+    const { gb, handler } = buildWithAgents({ '201': { agentEmail: 'alice@hw.com', active: true } });
+    await handler(job(AGENT));
+    expect((gb.records.at(-1)!.req as { agentEmail?: string }).agentEmail).toBe('david@himalayanwonders.com');
+  });
+});

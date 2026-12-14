@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   index,
   integer,
   jsonb,
@@ -25,6 +26,33 @@ export type OutboxType =
   | 'wa_send_outbound';
 
 export type OutboxState = 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'dead';
+
+/**
+ * Registered Telegram agents. A projection of the Guided Boost roster (GET /api/messaging/agents),
+ * keyed on the stable `agent_email`. GB remains the source of truth for the roster; this table adds
+ * MSB-local operational flags (is_admin, active override) and the Telegram DM chat mapping used for
+ * identity. Phase M0: registry + attribution only — no conversation assignment/ownership here yet.
+ */
+export const agents = pgTable('agents', {
+  id: id(),
+  // Stable identity from Guided Boost. Never derived from a Telegram display name.
+  agentEmail: text('agent_email').notNull().unique(),
+  // Human-readable label from GB (not used for authentication).
+  displayName: text('display_name'),
+  // The agent's Telegram DM chat id (identity for auth/attribution). Nullable; unique when present.
+  telegramChatId: text('telegram_chat_id').unique(),
+  // Telegram user id (from `message.from.id`); captured for future group-chat support, unused for auth now.
+  telegramUserId: text('telegram_user_id'),
+  // Brands this agent serves (string[] from GB).
+  brands: jsonb('brands'),
+  isAdmin: boolean('is_admin').notNull().default(false),
+  // Mirrors GB `enabled` (plus local override). Disabled/removed agents are deactivated, never deleted.
+  active: boolean('active').notNull().default(true),
+  source: text('source').notNull().default('gb'), // gb | config
+  lastSyncedAt: ts('last_synced_at'),
+  createdAt: ts('created_at').notNull().defaultNow(),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+});
 
 export const inboundEvents = pgTable('inbound_events', {
   id: id(),

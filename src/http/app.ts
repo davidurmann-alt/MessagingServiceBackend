@@ -5,6 +5,8 @@ import { whatsappWebhookRoutes } from './webhooks/whatsapp.js';
 import { twilioWhatsappWebhookRoutes } from './webhooks/twilio-whatsapp.js';
 import { twilioWhatsappStatusRoutes } from './webhooks/twilio-whatsapp-status.js';
 import { telegramWebhookRoutes } from './webhooks/telegram.js';
+import { adminRoutes } from './admin/routes.js';
+import type { AgentsRepo } from '../db/agents.repo.js';
 import type { ConversationsRepo } from '../db/conversations.repo.js';
 import type { TelegramRelaysRepo } from '../db/telegram-relays.repo.js';
 import type { TelegramProvider } from '../providers/telegram/provider.js';
@@ -36,6 +38,10 @@ export interface AppDeps {
   telegramProvider?: TelegramProvider;
   conversationsRepo?: ConversationsRepo;
   telegramRelaysRepo?: TelegramRelaysRepo;
+  /** Agent registry (M0). Required together with adminApiKey to mount the read-only admin API. */
+  agentsRepo?: AgentsRepo;
+  /** When set, mounts the read-only /admin API guarded by a constant-time X-Admin-Key check. */
+  adminApiKey?: string;
   agentChatId?: string;
   /** Reply-authorized chats (incl. the agent). When set, supersedes agentChatId for the allowlist. */
   replyChatIds?: string[];
@@ -101,6 +107,17 @@ export function buildApp(deps: AppDeps): FastifyInstance {
         inboundEventsRepo: deps.inboundEventsRepo,
         outboxRepo: deps.outboxRepo,
         publicBaseUrl: deps.publicBaseUrl,
+      }),
+    );
+  }
+  // Read-only admin API (agents + conversations). Mounts only when both the registry and the key are
+  // present — fail-closed: no ADMIN_API_KEY => no admin surface at all.
+  if (deps.adminApiKey && deps.agentsRepo && deps.conversationsRepo) {
+    app.register(
+      adminRoutes({
+        agents: deps.agentsRepo,
+        conversations: deps.conversationsRepo,
+        adminApiKey: deps.adminApiKey,
       }),
     );
   }

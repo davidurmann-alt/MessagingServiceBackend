@@ -3,6 +3,7 @@ import type { Db } from '../../db/client.js';
 import { ConversationsRepo } from '../../db/conversations.repo.js';
 import { MessagesRepo } from '../../db/messages.repo.js';
 import { TelegramRelaysRepo } from '../../db/telegram-relays.repo.js';
+import type { AgentsRepo } from '../../db/agents.repo.js';
 import type { GuidedBoostClient } from '../../guidedboost/client.js';
 import { makeProcessInboundWhatsapp } from '../../usecases/process-inbound-whatsapp.js';
 import type { HandlerRegistry } from '../registry.js';
@@ -57,6 +58,8 @@ export function registerOutboundPipeline(
     logger?: Logger;
     agentEmail?: string;
     resolveAgentEmail?: () => Promise<string | undefined>;
+    /** Agent registry for multi-agent outbound attribution (M1). */
+    agents?: AgentsRepo;
   },
 ): void {
   const conversations = new ConversationsRepo(d.db);
@@ -74,7 +77,7 @@ export function registerOutboundPipeline(
       logger: d.logger,
     }),
   );
-  registry.register('gb_record_outbound', makeGbRecordOutbound({ conversations, messages, gb: d.gb, agentEmail: d.agentEmail, resolveAgentEmail: d.resolveAgentEmail, agentChatId: d.agentChatId }));
+  registry.register('gb_record_outbound', makeGbRecordOutbound({ conversations, messages, gb: d.gb, agents: d.agents, agentEmail: d.agentEmail, resolveAgentEmail: d.resolveAgentEmail, agentChatId: d.agentChatId }));
   registry.register('handle_whatsapp_status', makeHandleWhatsappStatus({ messages, outbox: d.outbox, logger: d.logger }));
   registry.register('gb_update_status', makeGbUpdateStatus({ gb: d.gb }));
 }

@@ -63,6 +63,12 @@ export const envSchema = z.object({
   LEAD_API_BASE_URL: optionalStr,
   LEAD_API_KEY_MESSAGING: optionalStr,
 
+  // Read-only admin API (agents + conversations). The /admin routes mount ONLY when this is set
+  // (fail-closed); requests authenticate with a constant-time X-Admin-Key check. Unset => no admin surface.
+  ADMIN_API_KEY: optionalStr,
+  // Optional comma-separated agent emails granted is_admin in the registry (default: the primary agent).
+  ADMIN_AGENT_EMAILS: optionalStr,
+
   DEFAULT_BRAND: z.string().min(1).default('Himalayan Wonders'),
 
   OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().positive().default(8),

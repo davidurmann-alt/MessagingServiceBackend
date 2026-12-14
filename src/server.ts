@@ -7,6 +7,8 @@ import { runMigrations } from './db/migrate.js';
 import { ConversationsRepo } from './db/conversations.repo.js';
 import { TelegramRelaysRepo } from './db/telegram-relays.repo.js';
 import { InboundEventsRepo } from './db/inbound-events.repo.js';
+import { AgentsRepo } from './db/agents.repo.js';
+import { syncAgentsFromGuidedBoost } from './usecases/sync-agents.js';
 import { createShutdown } from './lifecycle/shutdown.js';
 import { OutboxRepo } from './outbox/repo.js';
 import { HandlerRegistry } from './outbox/registry.js';
@@ -67,6 +69,35 @@ async function main(): Promise<void> {
     logger,
   });
   const outboxRepo = new OutboxRepo(handle.db, config.OUTBOX_VISIBILITY_TIMEOUT_MS);
+
+  // M0: agent registry. Best-effort bootstrap — sync the GB roster, backfill the configured (David)
+  // agent, and flag admins. Never fatal: a GB outage leaves the registry untouched and boot continues.
+  const agentsRepo = new AgentsRepo(handle.db, logger);
+  try {
+    const syncRes = await syncAgentsFromGuidedBoost({ gb, agents: agentsRepo, brand: config.DEFAULT_BRAND, logger });
+    const primaryEmail = config.GUIDED_BOOST_AGENT_EMAIL ?? (await identity.getAgentEmail().catch(() => undefined));
+    if (primaryEmail && effectiveChatId) {
+      // Reclaim David's configured identity ONLY when a successful roster pull did not list him. If GB
+      // returned him (enabled OR disabled), the sync already wrote the correct active state and we must
+      // respect an explicit enabled:false rather than force him back on. A failed/empty pull (ok:false
+      // or absent) leaves his existing row untouched here; a brand-new row is always created active.
+      const absentFromRoster = syncRes.ok && !syncRes.seenEmails.includes(primaryEmail);
+      await agentsRepo.ensureConfiguredAgent({
+        agentEmail: primaryEmail,
+        telegramChatId: effectiveChatId,
+        isAdmin: true,
+        reactivate: absentFromRoster,
+      });
+    }
+    const adminEmails = dedupeChatIds([
+      ...(primaryEmail ? [primaryEmail] : []),
+      ...parseChatIds(config.ADMIN_AGENT_EMAILS),
+    ]);
+    if (adminEmails.length) await agentsRepo.setAdmins(adminEmails);
+  } catch (err) {
+    logger.warn({ err: (err as Error).message }, 'agent registry bootstrap failed (non-fatal)');
+  }
+
   const app = buildApp({
     logger,
     // Only expose the webhook when an app secret is configured (never verify against an empty secret).
@@ -99,6 +130,9 @@ async function main(): Promise<void> {
     telegramProvider: config.TELEGRAM_WEBHOOK_SECRET ? telegram : undefined,
     conversationsRepo: new ConversationsRepo(handle.db),
     telegramRelaysRepo: new TelegramRelaysRepo(handle.db),
+    // Read-only admin API: mounts only when ADMIN_API_KEY is set (fail-closed).
+    agentsRepo,
+    adminApiKey: config.ADMIN_API_KEY,
     agentChatId: effectiveChatId,
     // Reply-authorized set: the primary agent ALWAYS plus any opt-in TELEGRAM_REPLY_CHAT_IDS. Unset =>
     // just the primary agent (receive-only for everyone else). Extra repliers are not attributed to David.
@@ -173,6 +207,8 @@ async function main(): Promise<void> {
     ...pipelineDeps,
     agentEmail: config.GUIDED_BOOST_AGENT_EMAIL,
     resolveAgentEmail: () => identity.getAgentEmail(),
+    // M1: resolve the replying agent's email from the registry for correct per-agent attribution.
+    agents: agentsRepo,
     whatsapp: outboundWhatsapp,
   });
   const worker = new OutboxWorker({
