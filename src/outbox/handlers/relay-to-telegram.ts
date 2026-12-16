@@ -15,13 +15,29 @@ export interface RelayDeps {
   messages: MessagesRepo;
   relays: TelegramRelaysRepo;
   telegram: TelegramSender;
-  agentChatId: string;
+  /** Every recipient chat gets its own copy of the relay card. The first is the authorized agent. */
+  agentChatIds: string[];
+}
+
+/** De-duplicate while preserving order; drop empties. */
+function uniqueChatIds(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    const id = String(raw).trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
 }
 
 export function makeRelayToTelegram(deps: RelayDeps): OutboxHandler {
   return async (job) => {
     const { conversationId, messageId } = job.payload as { conversationId: string; messageId: string };
-    if (await deps.relays.findBySource(messageId, 'relay')) return; // already relayed
+    const chatIds = uniqueChatIds(deps.agentChatIds);
+    if (chatIds.length === 0) return; // no recipients configured; nothing to relay
     const convo = await deps.conversations.getById(conversationId);
     const msg = await deps.messages.getById(messageId);
     if (!convo || !msg) throw new Error(`relay: missing conversation or message (${conversationId}/${messageId})`);
@@ -31,13 +47,18 @@ export function makeRelayToTelegram(deps: RelayDeps): OutboxHandler {
       text: msg.text,
       media: msg.media as MediaRef | null,
     });
-    const { messageId: tgId } = await deps.telegram.send(deps.agentChatId, card);
-    await deps.relays.insert({
-      telegramChatId: String(deps.agentChatId),
-      telegramMessageId: String(tgId),
-      conversationId,
-      sourceMessageId: messageId,
-      kind: 'relay',
-    });
+    // Fan out: one message + one mapping row per recipient. Per-recipient idempotency means a job
+    // retry after a partial fan-out re-sends only to the chats that haven't received it yet.
+    for (const chatId of chatIds) {
+      if (await deps.relays.findBySourceAndChat(messageId, chatId, 'relay')) continue; // already relayed to this chat
+      const { messageId: tgId } = await deps.telegram.send(chatId, card);
+      await deps.relays.insert({
+        telegramChatId: chatId,
+        telegramMessageId: String(tgId),
+        conversationId,
+        sourceMessageId: messageId,
+        kind: 'relay',
+      });
+    }
   };
 }

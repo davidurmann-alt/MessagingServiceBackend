@@ -17,8 +17,42 @@ export const envSchema = z.object({
   META_WEBHOOK_VERIFY_TOKEN: optionalStr,
   WHATSAPP_BUSINESS_NUMBER: optionalStr,
 
+  // Twilio-hosted WhatsApp inbound (separate /webhooks/twilio/whatsapp endpoint; does not affect the
+  // Meta endpoint or outbound sending). The route registers only when BOTH of these are set.
+  // TWILIO_AUTH_TOKEN validates X-Twilio-Signature (fail-closed when missing).
+  TWILIO_AUTH_TOKEN: optionalStr,
+  // External origin Twilio signs against, e.g. https://messagingservice.onrender.com (no trailing
+  // slash, no path). Used instead of untrusted forwarded headers to reconstruct the exact signed URL,
+  // and to build the outbound status-callback URL.
+  PUBLIC_BASE_URL: optionalStr,
+
+  // Selects which provider PROCESSES inbound WhatsApp messages. Default 'meta' preserves existing
+  // behavior. When 'twilio', only the Twilio inbound route processes messages and the Meta inbound
+  // route quiet-acks (validates its signature, returns 200, but creates no events/messages/outbox
+  // jobs); when 'meta', the Twilio inbound route quiet-acks the same way. This prevents the same
+  // physical message being ingested by both providers (duplicate Telegram relays). Does NOT affect the
+  // Twilio outbound status-callback route, which stays active whenever Twilio is configured.
+  WHATSAPP_INBOUND_PROVIDER: z.enum(['meta', 'twilio']).default('meta'),
+
+  // Twilio WhatsApp OUTBOUND (optional). Selects which provider the outbound worker sends through.
+  // Default 'meta' preserves existing behavior; set 'twilio' to send via the Twilio sender.
+  WHATSAPP_OUTBOUND_PROVIDER: z.enum(['meta', 'twilio']).default('meta'),
+  // Twilio Account SID (public identifier); required for the REST client when provider=twilio.
+  TWILIO_ACCOUNT_SID: optionalStr,
+  // Explicit Twilio WhatsApp sender address, e.g. whatsapp:+17853775983 (no Messaging Service SID).
+  // Required when provider=twilio. Reuses TWILIO_AUTH_TOKEN as the REST credential.
+  TWILIO_WHATSAPP_FROM: optionalStr,
+
   TELEGRAM_BOT_TOKEN: optionalStr,
   TELEGRAM_AGENT_CHAT_ID: optionalStr,
+  // Optional comma-separated list of ADDITIONAL receive-only relay recipients. The authorized agent
+  // (TELEGRAM_AGENT_CHAT_ID / GB-discovered) is always included.
+  TELEGRAM_AGENT_CHAT_IDS: optionalStr,
+  // TEMPORARY/opt-in: comma-separated chats additionally authorized to REPLY (drive WhatsApp sends).
+  // The primary agent (TELEGRAM_AGENT_CHAT_ID / GB-discovered) is always authorized regardless. Unset =>
+  // only the primary agent can reply. Replies from these extra chats are recorded in GB WITHOUT the
+  // primary agent's email (they are not attributed to David). Remove the var to restore receive-only.
+  TELEGRAM_REPLY_CHAT_IDS: optionalStr,
   TELEGRAM_WEBHOOK_SECRET: optionalStr,
 
   GUIDED_BOOST_MODE: z.enum(['fake', 'http']).default('fake'),
@@ -28,6 +62,12 @@ export const envSchema = z.object({
   // Deployment-provided fallbacks (shared CallScheduler/GB host + the messaging-scoped key only).
   LEAD_API_BASE_URL: optionalStr,
   LEAD_API_KEY_MESSAGING: optionalStr,
+
+  // Read-only admin API (agents + conversations). The /admin routes mount ONLY when this is set
+  // (fail-closed); requests authenticate with a constant-time X-Admin-Key check. Unset => no admin surface.
+  ADMIN_API_KEY: optionalStr,
+  // Optional comma-separated agent emails granted is_admin in the registry (default: the primary agent).
+  ADMIN_AGENT_EMAILS: optionalStr,
 
   DEFAULT_BRAND: z.string().min(1).default('Himalayan Wonders'),
 

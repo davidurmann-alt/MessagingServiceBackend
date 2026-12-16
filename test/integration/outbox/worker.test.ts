@@ -117,6 +117,21 @@ describe('OutboxWorker', () => {
     expect(text).not.toContain('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345');
   });
 
+  it('redacts guest phone numbers (incl. separators) from the dead-letter alert', async () => {
+    const reg = new HandlerRegistry();
+    reg.register('wa_send_outbound', async () => {
+      throw new Error('WhatsApp send failed: 503 recipient +91 62917 64011 unavailable (also 916291764011)');
+    });
+    const { worker, alert } = make(reg);
+    await repo.enqueue({ type: 'wa_send_outbound', payload: {} });
+    for (let i = 1; i <= 5; i++) await worker.runOnce(future(i * 10 * 60_000));
+    const text = alert.mock.calls[0]![0];
+    expect(text).toContain('[redacted]');
+    expect(text).not.toContain('62917');
+    expect(text).not.toContain('64011');
+    expect(text).not.toContain('916291764011');
+  });
+
   it('a hung alert does not block the batch', async () => {
     const reg = new HandlerRegistry();
     reg.register('relay_to_telegram', async () => {

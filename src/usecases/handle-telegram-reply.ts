@@ -19,7 +19,8 @@ export async function handleTelegramReply(deps: TelegramReplyDeps, msg: Telegram
   const enqueue = (conversationId: string, outText: string) =>
     deps.outboxRepo.enqueue({
       type: 'wa_send_outbound',
-      payload: { conversationId, text: outText },
+      // replyChatId records WHICH authorized chat sent this, so GB attributes the sender correctly.
+      payload: { conversationId, text: outText, replyChatId: chat },
       idempotencyKey: `wasend:tg:${chat}:${msg.messageId}`,
     });
 

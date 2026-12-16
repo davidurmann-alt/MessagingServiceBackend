@@ -27,14 +27,21 @@ export class FakeTelegram implements TelegramSender {
   }
 }
 
-export async function setup() {
+export async function setup(opts: { relayChatIds?: string[] } = {}) {
   const h: DbHandle = await getDb({ DATABASE_URL: 'memory://' });
   await runMigrations(h);
   const outbox = new OutboxRepo(h.db);
   const gb = new FakeGuidedBoostClient();
   const telegram = new FakeTelegram();
   const registry = new HandlerRegistry();
-  registerInboundPipeline(registry, { db: h.db, outbox, gb, telegram, agentChatId: CHAT });
+  registerInboundPipeline(registry, {
+    db: h.db,
+    outbox,
+    gb,
+    telegram,
+    agentChatId: CHAT,
+    relayChatIds: opts.relayChatIds,
+  });
   const worker = new OutboxWorker({
     repo: outbox,
     registry,

@@ -128,6 +128,25 @@ describe('POST /webhooks/telegram', () => {
     expect(await rows('telegram_relays')).toHaveLength(before);
   });
 
+  it('a receive-only recipient that got a relay still cannot reply (not the authorized agent)', async () => {
+    const SECOND = 9103421297; // additional relay recipient, NOT the authorized agent chat
+    const c = await seedConv('15550001', '2026-01-01T00:00:00Z');
+    // this recipient received its own copy of the relay card (its own chat + message id)
+    await h.db.execute(
+      sql`insert into telegram_relays (telegram_chat_id, telegram_message_id, conversation_id, kind) values (${String(SECOND)}, ${'200'}, ${c}, ${'relay'})`,
+    );
+    // it replies to its own relayed card — must be ignored by the allowlist, no WhatsApp send
+    const r = await post(
+      { message_id: 9, text: 'I am not David', reply_to_message: { message_id: 200, chat: { id: SECOND } } },
+      SECRET,
+      3,
+      SECOND,
+    );
+    expect(r.statusCode).toBe(200);
+    expect(await jobs()).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
+
   it('reply_to unknown message -> notice, nothing enqueued', async () => {
     await seedConv('15550001', '2026-01-01T00:00:00Z');
     const r = await post({ message_id: 5, text: 'x', reply_to_message: { message_id: 42, chat: { id: CHAT } } });

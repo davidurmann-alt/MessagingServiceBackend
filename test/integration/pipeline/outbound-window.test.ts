@@ -7,6 +7,13 @@ import { registerOutboundPipeline } from '../../../src/outbox/handlers/index.js'
 let s: Awaited<ReturnType<typeof setup>>;
 const waSends: { to: string; text: string }[] = [];
 let waFail: (() => Error) | null = null;
+// Capturing logger: records warn() payloads so we can assert sanitized Meta error logging.
+const logs: Record<string, unknown>[] = [];
+const testLogger = {
+  warn: (o: Record<string, unknown>) => { logs.push(o); },
+  info: () => {}, error: () => {}, debug: () => {}, trace: () => {}, fatal: () => {},
+  child() { return testLogger; },
+} as unknown as import('pino').Logger;
 beforeAll(async () => {
   s = await setup();
   registerOutboundPipeline(s.registry, {
@@ -15,6 +22,7 @@ beforeAll(async () => {
     gb: s.gb,
     telegram: s.telegram,
     agentChatId: CHAT,
+    logger: testLogger,
     whatsapp: {
       send: async (m) => {
         if (waFail) throw waFail();
@@ -28,6 +36,7 @@ beforeEach(async () => {
   await s.reset();
   waSends.length = 0;
   waFail = null;
+  logs.length = 0;
 });
 afterAll(async () => {
   await s.h.close();
@@ -146,6 +155,57 @@ describe('wa_send_outbound failure handling', () => {
     const job = (await s.q("select state, attempts from outbox where type = 'wa_send_outbound'"))[0]!;
     expect(job.state).toBe('succeeded');
     expect(job.attempts).toBe(0);
+  });
+
+  it('4xx with structured Meta error: logs sanitized fields, redacts guest number, enriches failure_reason, no retry', async () => {
+    const id = await convo(1 * H);
+    await send(id, 'k-meta');
+    waFail = () =>
+      Object.assign(new Error('WhatsApp send failed: 400 {"error":{...}}'), {
+        status: 400,
+        waError: {
+          status: 400,
+          graphApiVersion: 'v21.0',
+          phoneNumberId: '1302628199594276',
+          messageType: 'text',
+          code: 131030,
+          message: '(#131030) Recipient phone number not in allowed list',
+          type: 'OAuthException',
+          errorSubcode: 2655007,
+          // separator-formatted number: must still be fully redacted
+          details: 'Recipient phone number not in allowed list: +91 62917 64011',
+          fbtraceId: 'AxyzTRACE',
+        },
+      });
+    await s.drain(4);
+
+    // structured Meta fields were logged, tagged as terminal (not retryable)
+    const log = logs.find((l) => l.event === 'whatsapp_send_failed')!;
+    expect(log).toMatchObject({
+      status: 400,
+      code: 131030,
+      type: 'OAuthException',
+      graphApiVersion: 'v21.0',
+      phoneNumberId: '1302628199594276',
+      messageType: 'text',
+      fbtraceId: 'AxyzTRACE',
+      willRetry: false,
+    });
+    // separator-formatted guest phone number is redacted out of the logged details
+    expect(String(log.details)).not.toContain('62917');
+    expect(String(log.details)).not.toContain('64011');
+    expect(String(log.details)).toContain('[redacted]');
+
+    // durable failure_reason now carries Meta's real reason (code preserved)
+    const row = (await s.q("select failure_reason from messages where outbound_key = 'k-meta'"))[0]!;
+    expect(String(row.failure_reason)).toContain('send_failed_400');
+    expect(String(row.failure_reason)).toContain('#131030');
+
+    // behavior preserved: handled (job succeeded), not retried, and a failed GB record written
+    const job = (await s.q("select state, attempts from outbox where type = 'wa_send_outbound'"))[0]!;
+    expect(job.state).toBe('succeeded');
+    expect(Number(job.attempts)).toBe(0);
+    expect(await s.q("select 1 from outbox where type = 'gb_record_outbound'")).toHaveLength(1);
   });
 
   it('5xx / network failure: throws so the outbox retries; recovers when Meta recovers', async () => {

@@ -45,8 +45,15 @@ the WhatsApp webhook route will not register.
 | `META_APP_SECRET` | HMAC signing secret for webhook verification | Meta (secret) |
 | `META_WEBHOOK_VERIFY_TOKEN` | GET-challenge verify token (you generate) | generate, e.g. `openssl rand -hex 32` |
 | `WHATSAPP_BUSINESS_NUMBER` | the business number (display/reference) | Meta |
+| `TWILIO_AUTH_TOKEN` | Twilio Auth Token; validates `X-Twilio-Signature` on `/webhooks/twilio/whatsapp`. Only needed if the WhatsApp number is managed via Twilio | Twilio (secret), optional |
+| `PUBLIC_BASE_URL` | external origin Twilio signs against, e.g. `https://<staging-host>` (no trailing slash/path). Required with `TWILIO_AUTH_TOKEN`; also builds the outbound status-callback URL | config, optional |
+| `WHATSAPP_OUTBOUND_PROVIDER` | `meta` (default) or `twilio` — which provider the outbound worker sends through. Keep `meta` unless cutting a number over to Twilio | config |
+| `TWILIO_ACCOUNT_SID` | Twilio Account SID (public id, `AC…`). Required when provider=twilio | Twilio, optional |
+| `TWILIO_WHATSAPP_FROM` | explicit sender, e.g. `whatsapp:+17853775983` (no Messaging Service SID). Required when provider=twilio | Twilio, optional |
 | `TELEGRAM_BOT_TOKEN` | bot token | Telegram (secret) |
-| `TELEGRAM_AGENT_CHAT_ID` | David's numeric Telegram chat id | obtain live (§5) |
+| `TELEGRAM_AGENT_CHAT_ID` | David's numeric Telegram chat id (the only chat allowed to reply) | obtain live (§5) |
+| `TELEGRAM_AGENT_CHAT_IDS` | optional comma-separated **receive-only** extra recipients (David always included) | optional |
+| `TELEGRAM_REPLY_CHAT_IDS` | **temporary/opt-in** comma-separated extra chats allowed to **reply** (David always allowed); replies from these chats are not attributed to David in GB. Unset ⇒ only David can reply | optional (§5a) |
 | `TELEGRAM_WEBHOOK_SECRET` | secret-token for `/webhooks/telegram` (you generate) | generate |
 | `DEFAULT_BRAND` | defaults to `Himalayan Wonders` | config |
 | `OUTBOX_*` | worker tuning (sensible defaults) | config |
@@ -173,6 +180,41 @@ cannot complete a real GB round-trip.
    `curl "https://api.telegram.org/bot<TOKEN>/getUpdates"` → `result[].message.chat.id`.
 3. Set `TELEGRAM_AGENT_CHAT_ID` to that numeric id. The service's **agent-chat
    allowlist** then ignores any update from a different chat (fail-closed).
+
+---
+
+## 5a. Temporary reply authorization for extra chats (`TELEGRAM_REPLY_CHAT_IDS`)
+
+Use this only to let a non-agent Telegram account drive WhatsApp sends during
+end-to-end testing. It is **opt-in** and leaves the default fail-closed behavior
+unchanged when unset.
+
+**Enable**
+
+1. Obtain the extra chat's numeric id the same way as §5.
+2. In Render, set `TELEGRAM_REPLY_CHAT_IDS` to that id (comma-separated for several),
+   e.g. `TELEGRAM_REPLY_CHAT_IDS=9103421297`, and redeploy.
+3. `TELEGRAM_AGENT_CHAT_ID` (David) stays authorized automatically — this var only
+   *adds* repliers. Every reply still requires the correct webhook secret, a reply to a
+   valid inquiry card (or confirm prompt), and passes through the same correlation,
+   idempotency, and retry controls.
+
+**Identity limitation (Guided Boost):** replies from these extra chats are **not**
+attributed to David in GB. They are recorded **without** an `agent_email`, because the
+originating chat does not match the agent chat and the extra chat is not a registered GB
+agent. This is deliberate — the service never silently records another person's reply as
+David. If you need correct attribution for that person, register them as a GB agent first
+(out of scope for this temporary authorization).
+
+**Disable (restore receive-only)**
+
+1. In Render, **remove** `TELEGRAM_REPLY_CHAT_IDS` (clear the value) and redeploy.
+2. After the redeploy, only `TELEGRAM_AGENT_CHAT_ID` is authorized to reply; the
+   previously-added chats are immediately receive-only again (their updates are ignored
+   by the allowlist). No code change or data migration is required.
+3. Verify: send a message from the de-authorized chat as a reply to a card — the service
+   returns `200` and enqueues **no** WhatsApp send (confirm via logs / outbox: no
+   `wasend` job for that update).
 
 ---
 

@@ -3,17 +3,7 @@ import type { OutboxJob, OutboxRepo } from './repo.js';
 import type { HandlerRegistry } from './registry.js';
 import { nextAttemptAt } from './backoff.js';
 import { newCorrelationId, withCorrelationId } from '../logging/request-context.js';
-
-const ALERT_MAX = 500;
-
-/** Strip URLs and token-shaped strings (provider errors embed them), then cap length. */
-export function sanitizeAlertText(text: string): string {
-  const clean = text
-    .replace(/https?:\/\/\S+/gi, '[url]')
-    .replace(/\d{5,}:[A-Za-z0-9_-]{20,}/g, '[token]')
-    .replace(/Bearer\s+\S+/gi, 'Bearer [token]');
-  return clean.length > ALERT_MAX ? clean.slice(0, ALERT_MAX - 1) + '…' : clean;
-}
+import { sanitizeAlertText } from '../logging/sanitize.js';
 
 function timeout<T>(p: Promise<T>, ms: number, what: string): Promise<T | void> {
   let t: NodeJS.Timeout | undefined;

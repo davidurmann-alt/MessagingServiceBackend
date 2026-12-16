@@ -11,6 +11,13 @@ export interface WhatsAppWebhookDeps {
   provider: WhatsAppCloudProvider;
   inboundEventsRepo: InboundEventsRepo;
   outboxRepo: OutboxRepo;
+  /**
+   * Whether Meta is the selected inbound provider. When false, the route still registers and still
+   * validates the HMAC (bad signatures are still rejected), but a valid request is quiet-acked (200)
+   * WITHOUT creating any inbound event, message, or outbox job — so the same physical message is not
+   * ingested by both providers. Defaults to true (unchanged behavior when unset).
+   */
+  active?: boolean;
 }
 
 export function whatsappWebhookRoutes(deps: WhatsAppWebhookDeps) {
@@ -39,6 +46,11 @@ export function whatsappWebhookRoutes(deps: WhatsAppWebhookDeps) {
       if (typeof sig !== 'string' || !deps.provider.verifySignature(rawBody, sig)) {
         return reply.code(401).send();
       }
+      // Inbound-provider selection: when Meta is NOT the selected inbound provider, acknowledge (200)
+      // AFTER signature validation but persist/enqueue nothing. Validating first keeps the security
+      // posture intact (a forged request is still 401); only ingestion is skipped, so Twilio remains
+      // the sole processor and no duplicate events/jobs are created.
+      if (deps.active === false) return reply.code(200).send();
       const body = req.body;
       let events: ReturnType<WhatsAppCloudProvider['parseInbound']> = [];
       let parseError: string | null = null;

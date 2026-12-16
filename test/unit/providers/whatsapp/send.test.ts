@@ -28,4 +28,42 @@ describe('send error status', () => {
     nock('https://graph.facebook.com').post('/v21.0/123/messages').reply(503, 'down');
     await expect(p.send({ to: '1', text: 'x' })).rejects.toMatchObject({ status: 503 });
   });
+
+  it('attaches structured Meta error fields (code/message/type/subcode/details/fbtrace) on 400', async () => {
+    nock('https://graph.facebook.com')
+      .post('/v21.0/123/messages')
+      .reply(400, {
+        error: {
+          message: '(#131030) Recipient phone number not in allowed list',
+          type: 'OAuthException',
+          code: 131030,
+          error_subcode: 2655007,
+          error_data: { messaging_product: 'whatsapp', details: 'Recipient phone number not in allowed list' },
+          fbtrace_id: 'AxyzTRACE',
+        },
+      });
+    await expect(p.send({ to: '1', text: 'x' })).rejects.toMatchObject({
+      status: 400,
+      waError: {
+        status: 400,
+        graphApiVersion: 'v21.0',
+        phoneNumberId: '123',
+        messageType: 'text',
+        code: 131030,
+        type: 'OAuthException',
+        errorSubcode: 2655007,
+        message: '(#131030) Recipient phone number not in allowed list',
+        details: 'Recipient phone number not in allowed list',
+        fbtraceId: 'AxyzTRACE',
+      },
+    });
+  });
+
+  it('non-JSON error body still attaches status + request context (no parse throw)', async () => {
+    nock('https://graph.facebook.com').post('/v21.0/123/messages').reply(400, 'oops not json');
+    await expect(p.send({ to: '1', text: 'x' })).rejects.toMatchObject({
+      status: 400,
+      waError: { status: 400, graphApiVersion: 'v21.0', phoneNumberId: '123', messageType: 'text' },
+    });
+  });
 });

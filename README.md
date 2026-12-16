@@ -87,8 +87,15 @@ Config is validated with zod at boot; empty values count as unset. See `.env.exa
 | | `META_APP_SECRET` | | webhook signature verification |
 | | `META_WEBHOOK_VERIFY_TOKEN` | | webhook subscription handshake |
 | | `WHATSAPP_BUSINESS_NUMBER` | | |
+| WhatsApp / Twilio | `TWILIO_AUTH_TOKEN` | | Twilio Auth Token; validates `X-Twilio-Signature` (inbound + status callbacks) and is the REST credential for Twilio outbound. Inbound route registers only with `PUBLIC_BASE_URL` too |
+| | `PUBLIC_BASE_URL` | | external origin Twilio signs against, e.g. `https://svc.onrender.com` (no trailing slash/path); used instead of untrusted proxy headers, and to build the outbound status-callback URL |
+| | `WHATSAPP_OUTBOUND_PROVIDER` | `meta` | `meta` or `twilio` — which provider the outbound worker sends through. Default `meta` is unchanged |
+| | `TWILIO_ACCOUNT_SID` | | Twilio Account SID (public id). Required when `WHATSAPP_OUTBOUND_PROVIDER=twilio` |
+| | `TWILIO_WHATSAPP_FROM` | | explicit sender, e.g. `whatsapp:+17853775983` (no Messaging Service SID). Required when `WHATSAPP_OUTBOUND_PROVIDER=twilio` |
 | Telegram | `TELEGRAM_BOT_TOKEN` | | |
-| | `TELEGRAM_AGENT_CHAT_ID` | | single agent chat (Phase 1) |
+| | `TELEGRAM_AGENT_CHAT_ID` | | authorized agent chat — the ONLY chat allowed to reply/send |
+| | `TELEGRAM_AGENT_CHAT_IDS` | | optional comma-separated extra **receive-only** relay recipients (agent chat is always included) |
+| | `TELEGRAM_REPLY_CHAT_IDS` | | **temporary/opt-in** comma-separated extra chats authorized to **reply** (agent chat always authorized). Replies from these chats are **not** attributed to the agent in Guided Boost. Unset ⇒ only the agent chat can reply |
 | | `TELEGRAM_WEBHOOK_SECRET` | | checked against the webhook secret-token header |
 | Guided Boost | `GUIDED_BOOST_MODE` | fake | `fake` or `http` |
 | | `GUIDED_BOOST_BASE_URL` | | needed for `http` |
@@ -114,8 +121,11 @@ Config is validated with zod at boot; empty values count as unset. See `.env.exa
 ## Webhook setup
 
 - **WhatsApp (Meta)**: in the Meta app's WhatsApp configuration set the callback URL to `https://<host>/webhooks/whatsapp` and the verify token to `META_WEBHOOK_VERIFY_TOKEN` (handled by the GET handshake). Set `META_APP_SECRET` so POST signatures are verified. Subscribe to the `messages` field.
+- **WhatsApp (Twilio)**: for a Twilio-hosted WhatsApp sender, set the "When a message comes in" webhook to `https://<host>/webhooks/twilio/whatsapp` (HTTP POST). The endpoint validates `X-Twilio-Signature` with the official Twilio SDK against `TWILIO_AUTH_TOKEN`, normalizes the form-encoded payload into the same internal inbound event, and feeds the existing pipeline (dedup on `MessageSid`). It replies with empty TwiML. Requires both `TWILIO_AUTH_TOKEN` and `PUBLIC_BASE_URL`; the signature is validated against `PUBLIC_BASE_URL` + the request path, **not** proxy headers.
+- **WhatsApp outbound provider (Meta or Twilio):** the outbound worker sends through the provider named by `WHATSAPP_OUTBOUND_PROVIDER` (default `meta`, unchanged). Set it to `twilio` — plus `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_WHATSAPP_FROM` (e.g. `whatsapp:+17853775983`, **no** Messaging Service SID) — to send via Twilio `messages.create()`. The outbox, idempotency (`outbound_key`), retry/dead-letter, and Guided Boost recording are identical for both providers. When `twilio` is selected and `PUBLIC_BASE_URL` is set, each send registers a `statusCallback` to `POST /webhooks/twilio/whatsapp/status`, which validates `X-Twilio-Signature`, maps Twilio statuses (`queued/sent/delivered/read/failed/undelivered`) to the internal vocabulary, and feeds the existing status pipeline (deduped per `MessageSid`+status). The **24-hour free-form window** rule is a WhatsApp-platform rule and applies to Twilio too; the existing window gate is correct (outside the window Twilio returns `63016`). Inbound and outbound provider should match for a given number.
 - **Telegram**: register the bot webhook (Bot API `setWebhook`) with url `https://<host>/webhooks/telegram` and `secret_token` equal to `TELEGRAM_WEBHOOK_SECRET`.
-- In Phase 1 the single agent chat is configured by env: `TELEGRAM_AGENT_CHAT_ID`.
+- In Phase 1 the authorized agent chat is configured by env: `TELEGRAM_AGENT_CHAT_ID`. To mirror inbound inquiries to additional **receive-only** Telegram accounts, set `TELEGRAM_AGENT_CHAT_IDS` (comma-separated); each listed chat gets its own copy of every relay, but only `TELEGRAM_AGENT_CHAT_ID` is authorized to reply (drive WhatsApp sends) — replies from any other chat are ignored by the allowlist. Historical messages are never re-sent; fan-out applies only to new inbound messages.
+- **Temporary reply authorization (opt-in):** to let additional chats *reply* (drive WhatsApp sends) during end-to-end testing, set `TELEGRAM_REPLY_CHAT_IDS` (comma-separated). The agent chat (`TELEGRAM_AGENT_CHAT_ID`) is always authorized; this var only *adds* repliers. When unset, behavior is unchanged — only the agent chat can reply and all other chats (including `TELEGRAM_AGENT_CHAT_IDS` recipients) stay receive-only. The reply-authorized set is independent of the receive-only fan-out set, and the same webhook secret, reply-to card mapping, correlation, and idempotency controls apply to every reply. **Identity note:** replies from these extra chats are **not** attributed to the agent in Guided Boost — they are recorded without an `agent_email`, because those chats are not registered GB agents (attribution is keyed on the originating chat matching the agent chat). To revoke, clear `TELEGRAM_REPLY_CHAT_IDS` and redeploy; receive-only behavior is restored immediately for those chats.
 
 Both endpoints must be reachable over public HTTPS (use a tunnel for local testing).
 

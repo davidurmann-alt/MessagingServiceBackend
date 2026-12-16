@@ -26,8 +26,8 @@ export function makeTelegramEnrich(deps: EnrichDeps): OutboxHandler {
       trip?: string;
       guestFirstName?: string;
     };
-    const relay = await deps.relays.findBySource(p.messageId, 'relay');
-    if (!relay) throw new Error('telegram_enrich: relay not sent yet'); // retry later
+    const relays = await deps.relays.findAllBySource(p.messageId, 'relay');
+    if (relays.length === 0) throw new Error('telegram_enrich: relay not sent yet'); // retry later
     const convo = await deps.conversations.getById(p.conversationId);
     const msg = await deps.messages.getById(p.messageId);
     if (!convo || !msg) throw new Error('telegram_enrich: missing conversation or message');
@@ -40,6 +40,14 @@ export function makeTelegramEnrich(deps: EnrichDeps): OutboxHandler {
       trip: p.trip,
       leadOwner: p.leadOwner,
     });
-    await deps.telegram.editMessage(relay.telegramChatId, Number(relay.telegramMessageId), card);
+    // Enrich every recipient's copy. Editing a card that already shows this exact text returns
+    // Telegram's "message is not modified" — benign on a retry, so it is tolerated per card.
+    for (const relay of relays) {
+      try {
+        await deps.telegram.editMessage(relay.telegramChatId, Number(relay.telegramMessageId), card);
+      } catch (err) {
+        if (!/not modified/i.test(err instanceof Error ? err.message : '')) throw err;
+      }
+    }
   };
 }
