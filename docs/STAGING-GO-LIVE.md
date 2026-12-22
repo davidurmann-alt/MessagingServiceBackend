@@ -1,297 +1,373 @@
-# Messaging Service — Staging & Go-Live Runbook (Phase 1)
+# Messaging Service — Staging & Go-Live Runbook (Dec 21 contract)
 
 > **No secrets in this file.** It names environment variables only. Put real values
 > in an untracked `.env` (local) or your deployment secret store. Never commit values.
 
-This runbook operationalizes connecting the already-built, already-reviewed Phase 1
-service to the real Guided Boost, WhatsApp Cloud API, and Telegram environments and
-validating it end-to-end. The code is complete and tested on `feat/messaging-service-phase1`
-(170 tests, tsc clean, build OK). What remains is deployment + live validation, which
-must happen on a reachable staging host — it cannot be done from a sandbox with no
-public HTTPS ingress.
+This runbook validates the **Dec 21 messaging contract** implementation (commit
+`969f8fe`) against the real Guided Boost, WhatsApp (Meta Cloud API / Twilio), and
+Telegram environments. It supersedes the earlier Phase-1 runbook, which only covered
+`identify / messages / message-status / agents / activity`.
+
+**What "done in code" means vs "verified live" — read this first.** The service passes
+**406 automated tests** (unit + integration) with `tsc` clean and a clean build. Those
+tests run against a **deterministic in-memory fake** of Guided Boost and **mocked** HTTP
+(nock) — they prove *our code behaves correctly against the contract as written in
+`messaging.md`*. **They do NOT prove that the live Guided Boost returns those exact
+shapes.** In particular, the endpoints added since Phase 1 —
+`agent-link`, `relay-messages`, `claim`, `release`, `conversations`, `link-email`
+(and the assistant-data endpoints `trips`, `knowledge`, `conversation-facts`) — have
+**never been exercised against the real Guided Boost**. Verifying them live is the main
+purpose of this runbook. **Do not call staging production-ready because the test suite is
+green.**
 
 ---
 
 ## 1. Credential hygiene (do this first)
 
-Any credential that has been pasted into a chat, ticket, email, or screenshot is
-**compromised** and must be rotated before production:
+Any credential pasted into a chat, ticket, email, or screenshot is **compromised** and
+must be rotated before production:
 
 - **Meta/WhatsApp:** regenerate the access token; **reset the App Secret** (Meta App
-  dashboard → Settings → Basic). A reset App Secret invalidates the old one.
+  dashboard → Settings → Basic). Resetting invalidates the old secret.
 - **Telegram:** `@BotFather` → `/revoke` → issue a new bot token.
-- Store the new values only in the deployment secret store / local `.env`.
+- **Guided Boost:** if the `X-Lead-API-Key` was ever exposed, ask David to rotate it.
+- Store new values only in the deployment secret store / local `.env`.
 
-The service already avoids logging secrets (the alerter sanitizes URLs/tokens; errors
-are truncated). Keep it that way — never add a log line that prints a token or key.
+The service avoids logging secrets (the alerter sanitizes URLs/tokens; errors are
+truncated; the admin API masks phone numbers to last-4). Keep it that way — never add a
+log line that prints a token, key, or full phone number.
 
 ---
 
-## 2. Exact environment variables the service reads
+## 2. Prerequisites and staging environment
 
-These are the **canonical names the code actually reads** (`src/config/env.ts`). Note
-the WhatsApp ones are prefixed `META_…`, not `WHATSAPP_…` — use these exact names or
-the WhatsApp webhook route will not register.
+A real end-to-end test needs, at minimum:
 
-| Variable (exact) | Purpose | Source |
+1. **A reachable staging host** with public HTTPS ingress (Meta and Telegram push
+   webhooks to it; a sandbox cannot receive them).
+2. **Its own PostgreSQL database** — the service runs its own Drizzle migrations and owns
+   its tables. **Do NOT point `DATABASE_URL` at the CRM/CallScheduler database**; that
+   violates the service boundary. The variable name may be shared across deployments, but
+   the value here must be a separate database.
+3. **Guided Boost inputs** (base URL, scoped key, agent email) — see §3.
+4. **Telegram** bot token + webhook secret; **Meta** (or **Twilio**) WhatsApp credentials.
+5. **Rotated credentials** (per §1).
+
+Until 1–3 are in place, the service runs correctly in `GUIDED_BOOST_MODE=fake` (which
+**writes nothing to Guided Boost**) and cannot complete a real GB round-trip.
+
+### 2a. Exact environment variables the code reads (`src/config/env.ts`)
+
+WhatsApp variables are prefixed `META_…`, **not** `WHATSAPP_…` — use these exact names or
+the Meta webhook route will not register.
+
+| Variable (exact) | Purpose | Required? |
 |---|---|---|
-| `DATABASE_URL` | Postgres connection (`postgres://…`) | staging/prod DB |
-| `GUIDED_BOOST_MODE` | `fake` or `http` — set `http` for real GB | config |
-| `GUIDED_BOOST_BASE_URL` | GB host root; adapter appends `/api/messaging/…` | **David** |
-| `GUIDED_BOOST_API_KEY` | sent as `X-Lead-API-Key` | **David** (secret) |
-| `GUIDED_BOOST_AGENT_EMAIL` | David's Phase-1 agent email, sent as `agent_email` on outbound records (from `GET /api/messaging/agents` or David) | **David** |
-| `META_WHATSAPP_ACCESS_TOKEN` | Graph API bearer token | Meta (secret) |
-| `META_WHATSAPP_PHONE_NUMBER_ID` | WhatsApp phone number id | Meta |
-| `META_APP_SECRET` | HMAC signing secret for webhook verification | Meta (secret) |
-| `META_WEBHOOK_VERIFY_TOKEN` | GET-challenge verify token (you generate) | generate, e.g. `openssl rand -hex 32` |
-| `WHATSAPP_BUSINESS_NUMBER` | the business number (display/reference) | Meta |
-| `TWILIO_AUTH_TOKEN` | Twilio Auth Token; validates `X-Twilio-Signature` on `/webhooks/twilio/whatsapp`. Only needed if the WhatsApp number is managed via Twilio | Twilio (secret), optional |
-| `PUBLIC_BASE_URL` | external origin Twilio signs against, e.g. `https://<staging-host>` (no trailing slash/path). Required with `TWILIO_AUTH_TOKEN`; also builds the outbound status-callback URL | config, optional |
-| `WHATSAPP_OUTBOUND_PROVIDER` | `meta` (default) or `twilio` — which provider the outbound worker sends through. Keep `meta` unless cutting a number over to Twilio | config |
-| `TWILIO_ACCOUNT_SID` | Twilio Account SID (public id, `AC…`). Required when provider=twilio | Twilio, optional |
-| `TWILIO_WHATSAPP_FROM` | explicit sender, e.g. `whatsapp:+17853775983` (no Messaging Service SID). Required when provider=twilio | Twilio, optional |
-| `TELEGRAM_BOT_TOKEN` | bot token | Telegram (secret) |
-| `TELEGRAM_AGENT_CHAT_ID` | David's numeric Telegram chat id (the only chat allowed to reply) | obtain live (§5) |
-| `TELEGRAM_AGENT_CHAT_IDS` | optional comma-separated **receive-only** extra recipients (David always included) | optional |
-| `TELEGRAM_REPLY_CHAT_IDS` | **temporary/opt-in** comma-separated extra chats allowed to **reply** (David always allowed); replies from these chats are not attributed to David in GB. Unset ⇒ only David can reply | optional (§5a) |
-| `TELEGRAM_WEBHOOK_SECRET` | secret-token for `/webhooks/telegram` (you generate) | generate |
+| `DATABASE_URL` | Postgres connection (`postgres://…`). Its **own** DB. | **Required** (only hard-required secret; boot fails fast without it) |
+| `GUIDED_BOOST_MODE` | `fake` (default) or `http`. **Set `http` in staging/prod.** | Required for live GB |
+| `GUIDED_BOOST_BASE_URL` | GB host root; adapter appends `/api/messaging/…` | **David** (http mode) |
+| `GUIDED_BOOST_API_KEY` | sent as `X-Lead-API-Key`; read+write messaging scope | **David**, secret (http mode) |
+| `GUIDED_BOOST_AGENT_EMAIL` | the Phase-1 agent email, sent as `agent_email` on outbound records | **David** (else `agent_email` is omitted) |
+| `LEAD_API_BASE_URL` | fallback for `GUIDED_BOOST_BASE_URL` | optional |
+| `LEAD_API_KEY_MESSAGING` | fallback for `GUIDED_BOOST_API_KEY` (messaging scope) | optional |
+| `META_WHATSAPP_PHONE_NUMBER_ID` | WhatsApp phone number id | Meta inbound/outbound |
+| `META_WHATSAPP_ACCESS_TOKEN` | Graph API bearer token | Meta, secret |
+| `META_APP_SECRET` | HMAC secret for webhook verification | Meta, secret (route only mounts when set) |
+| `META_WEBHOOK_VERIFY_TOKEN` | GET-challenge verify token (you generate) | Meta |
+| `WHATSAPP_BUSINESS_NUMBER` | business number (display/reference) | Meta |
+| `WHATSAPP_INBOUND_PROVIDER` | `meta` (default) or `twilio` — which provider **processes** inbound | config |
+| `WHATSAPP_OUTBOUND_PROVIDER` | `meta` (default) or `twilio` — which provider **sends** outbound | config |
+| `TWILIO_AUTH_TOKEN` | validates `X-Twilio-Signature`; also the REST credential | Twilio, optional |
+| `TWILIO_ACCOUNT_SID` | Twilio Account SID (`AC…`) | required when provider=twilio |
+| `TWILIO_WHATSAPP_FROM` | explicit sender, e.g. `whatsapp:+17853775983` | required when provider=twilio |
+| `PUBLIC_BASE_URL` | external origin Twilio signs against (no trailing slash/path); builds the status-callback URL | required with Twilio |
+| `TELEGRAM_BOT_TOKEN` | bot token | Telegram, secret (route only mounts when set) |
+| `TELEGRAM_WEBHOOK_SECRET` | `X-Telegram-Bot-Api-Secret-Token` for `/webhooks/telegram` (you generate) | Telegram (route only mounts when set) |
+| `TELEGRAM_AGENT_CHAT_ID` | the primary agent's numeric chat id (bootstrap reply authorization) | recommended (see §5) |
+| `TELEGRAM_AGENT_CHAT_IDS` | optional comma-separated **receive-only** extra recipients | optional |
+| `TELEGRAM_REPLY_CHAT_IDS` | optional comma-separated extra chats allowed to **reply** (bootstrap floor; see §5/§7) | optional |
+| `ADMIN_API_KEY` | mounts the read-only `/admin` HTTP API (fail-closed; `X-Admin-Key`, constant-time) | optional |
+| `ADMIN_AGENT_EMAILS` | comma-separated agent emails granted `is_admin` in the registry at boot | optional (needed for §8 admin tests) |
 | `DEFAULT_BRAND` | defaults to `Himalayan Wonders` | config |
-| `OUTBOX_*` | worker tuning (sensible defaults) | config |
+| `OUTBOX_MAX_ATTEMPTS` / `OUTBOX_BACKOFF_BASE_MS` / `OUTBOX_VISIBILITY_TIMEOUT_MS` / `OUTBOX_POLL_INTERVAL_MS` | worker tuning (defaults 8 / 1000 / 120000 / 1000) | config |
 
-**Reusing the CallScheduler / Guided Boost deployment config**
+Precedence: `GUIDED_BOOST_BASE_URL` ?? `LEAD_API_BASE_URL`; `GUIDED_BOOST_API_KEY` ??
+`LEAD_API_KEY_MESSAGING`. Never use `LEAD_API_KEY_CALLER` (lacks messaging scope → 403).
 
-| Variable | Role |
-|---|---|
-| `LEAD_API_BASE_URL` | optional fallback for `GUIDED_BOOST_BASE_URL` (`https://guided-boost.lovable.app`) |
-| `LEAD_API_KEY_MESSAGING` | optional fallback for `GUIDED_BOOST_API_KEY` (messaging scope) |
-
-Precedence: `GUIDED_BOOST_BASE_URL` ?? `LEAD_API_BASE_URL`; `GUIDED_BOOST_API_KEY` ?? `LEAD_API_KEY_MESSAGING`.
-Never use `LEAD_API_KEY_CALLER` (403s on messaging writes) nor `CRM_AGENT_EMAIL`/`CRM_AGENT_NAME`.
-
-**`DATABASE_URL` decision:** the Messaging Service requires its OWN PostgreSQL database
-(it runs its own Drizzle migrations and creates its own tables). Do NOT point it at the
-CRM/CallScheduler database: co-mingling the two services' schemas violates the
-independent-service boundary. The variable name may be shared across deployments; its
-value here must be a separate database.
-
-**Agent identity discovery:** `agent_email` is auto-discovered from `GET /api/messaging/agents`
-(override: `GUIDED_BOOST_AGENT_EMAIL`; omitted if neither is available). The Telegram chat id
-is auto-discovered at startup when `TELEGRAM_AGENT_CHAT_ID` is unset (http mode, best effort,
-never blocks boot), but remains locally configurable and authoritative: the agent-chat
-allowlist is a fail-closed security control that must function even if GB is unreachable
-(preserving relay decoupling), so it cannot depend on a live GB call per request. If
-discovery yields nothing the Telegram route stays fail-closed. Recommended: still set
-`TELEGRAM_AGENT_CHAT_ID` explicitly in production.
-
-> **Naming note:** an earlier spec draft listed `WHATSAPP_ACCESS_TOKEN`,
-> `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`. The code
-> uses the `META_…` names above (per "follow the existing configuration system"). If
-> you would prefer the service to also accept the `WHATSAPP_…` names as aliases, that's
-> a small, reviewed code change — say the word.
-
-In `http` mode the service **fails fast at boot** if `GUIDED_BOOST_BASE_URL` or
-`GUIDED_BOOST_API_KEY` is missing — intentional, so a half-configured client never runs.
+**Safety guard (new):** in `http` mode the service **fails fast at boot** if the base URL
+or key is missing. In any non-`http` mode it now **logs a warning** that the fake client
+is active and nothing is written to GB — **escalated to an error-level log when
+`NODE_ENV=production`**. If you set `GUIDED_BOOST_MODE=http` and still see that log, the
+mode did not take effect.
 
 ---
 
-## 2a. Exact commands (verified against `package.json` + routes)
+## 3. Guided Boost HTTP configuration
 
-Placeholders in `<…>` are set via env/secrets — never inline real values.
+1. Set `GUIDED_BOOST_MODE=http`.
+2. Provide `GUIDED_BOOST_BASE_URL`, `GUIDED_BOOST_API_KEY`, `GUIDED_BOOST_AGENT_EMAIL`
+   (from David, or `GUIDED_BOOST_AGENT_EMAIL` can be read from `GET /api/messaging/agents`
+   which also returns the agent's Telegram `chat_id`).
+3. Confirm with David that the messaging key is **authorized for all the endpoints in
+   §4** (not just the Phase-1 subset) and that those endpoints are deployed on the GB host.
+4. All calls go to base `/api/messaging/…` with header `X-Lead-API-Key` on every request,
+   a 10-second timeout, and retry handled by the outbox (5xx/503/429/408 and
+   message-status-404 are retried; 400/401/403/409 are permanent).
 
+**Reachability-only probe (safe, changes nothing):**
 ```bash
-# Install + build (produces dist/server.js)
-npm ci
-npm run build
-
-# Run database migrations (standalone CLI; reads DATABASE_URL, applies drizzle/0000–0002).
-# Migrations ALSO run automatically on service boot — this is for an explicit pre-deploy run.
-DATABASE_URL="postgres://<user>:<pass>@<host>:5432/<db>" npm run db:migrate
-
-# Start the service (loads ./.env if present; in a container, env comes from the environment block)
-npm start
-#   dev loop instead: npm run dev
-
-# Health (liveness) — expect HTTP 200 {"status":"ok"}
-curl -fsS https://<staging-host>/health
-
-# Readiness (DB reachable + migrations applied) — expect 200; 503 if DB down
-curl -fsS https://<staging-host>/ready
-
-# Configure the Telegram webhook (secret_token must equal TELEGRAM_WEBHOOK_SECRET)
-curl -fsS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-  --data-urlencode "url=https://<staging-host>/webhooks/telegram" \
-  --data-urlencode "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
-
-# Obtain David's Telegram chat id (after David sends the bot a message) → result[].message.chat.id
-curl -fsS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getUpdates"
-# then set TELEGRAM_AGENT_CHAT_ID=<that numeric id>
-
-# GB reachability only (does NOT hit a guessed endpoint; any status incl 401/404 proves reachable)
+# Any status (incl 401/404) proves the host is reachable. Do NOT probe invented paths.
 curl -sS -o /dev/null -w "%{http_code}\n" "https://<GUIDED_BOOST_BASE_URL>/"
 ```
 
-**Meta WhatsApp webhook** is configured in the Meta App dashboard (not a curl): App →
-WhatsApp → Configuration → Callback URL `https://<staging-host>/webhooks/whatsapp`,
-Verify token = `META_WEBHOOK_VERIFY_TOKEN`, subscribe to the `messages` field. Meta then
-calls `GET /webhooks/whatsapp` to verify; inbound `POST`s are HMAC-verified against
-`META_APP_SECRET`.
+---
 
-**Verify Guided Boost connectivity (real):** there is no guessed health path — do NOT
-probe invented endpoints. Once the base URL, scoped key and `GUIDED_BOOST_AGENT_EMAIL` (§7) are set and
-`GUIDED_BOOST_MODE=http`, the real connectivity test is **one controlled `identify`**
-observed end-to-end via a staging inbound message (§8 step 2–3).
+## 4. Guided Boost endpoint verification (the core live-integration gap)
+
+**Status: NOT verified against live GB.** Each endpoint below is implemented in
+`src/guidedboost/http-client.ts` against the `messaging.md` schema and covered by
+automated tests **against a fake**. Run **one controlled call per endpoint** against the
+real GB and confirm the response parses and matches `messaging.md`. Use a **test number
+on `INBOUND_QA_NUMBERS`** (David adds them) so no real lead/agent is touched.
+
+For every row: **Real integration = YES.** Safety: use test numbers/leads; a knowledge
+proposal made while testing is an unapproved draft — tell David which to delete.
+
+| Endpoint | How to exercise | Expected (per `messaging.md`) |
+|---|---|---|
+| `POST identify` | Send one controlled inbound (test number) | 200 with `conversation_id`, `person_id`, `lead.lead_id`, `case`, `routing`, `owner` (or null), `agents` |
+| `POST messages` | Follows identify automatically on inbound/outbound | 201 first time; 200 `created:false` on the same `provider_message_id` |
+| `POST message-status` | Triggered by a WhatsApp delivery receipt | 200 `changed:true/false`; **404 = not recorded yet → retried** |
+| `GET agents` | Boot roster sync; or probe once | `{ agents: [...] }`; each with `agent_email`, `chat_id`, `enabled`, `brands` |
+| `GET activity` | Optional | `{ agents: { active, last_active_at, window_minutes } }` |
+| `POST agent-link` | Telegram `/start` + share own contact (§5) | `{ linked:true, agent:{…} }` for an approved number; `{ linked:false, agent:null }` otherwise |
+| `POST relay-messages` | Fires automatically on every bot↔agent line (non-blocking) | 201 first time; 200 `created:false` on repeat; `recorded:false` if the chat is no agent |
+| `POST claim` | Reply to an unassigned guest's card (§7) | 200 `claimed:true` (owner set); **409 `claimed:false` with `why` + `owner`** on a lost race; 403 if not a brand agent |
+| `POST release` | `/release <note>` on a card (§7) | 200 `released:false` + `ask` when GB needs placement; 200 `released:true` + `routing` once placed; 400 (no note/bad colleague); 409 (not owner / booked call) |
+| `GET conversations` | `/mine`, `/unassigned`, `/awaiting` (§7–§8) | `{ conversations: [...] }` filtered by `agent_email` / `unassigned=1` / `awaiting=1` |
+| `POST link-email` | Guest sends an email in-message (§5) | `{ linked:true, owner:{…} }` or `{ linked:false, owner:null }` — and **nothing else** |
+
+**Do not** claim any of these verified until you have observed a real 2xx/expected status
+and a parseable body. Record each in the §12 checklist.
 
 ---
 
-## 3. Blockers to a real end-to-end test (what's genuinely needed)
+## 5. Telegram agent registration and contact verification
 
-1. **A reachable staging host** (public HTTPS) running the service + a real Postgres.
-   Meta/Telegram push webhooks to it; a sandbox cannot receive them.
-2. **Guided Boost wire contract** — verified: the adapter is implemented against David's
-   actual `/api/messaging/*` schemas. Nothing to confirm; only the inputs in item 3 are needed.
-3. **`GUIDED_BOOST_BASE_URL`, a scoped `GUIDED_BOOST_API_KEY` and `GUIDED_BOOST_AGENT_EMAIL`** (not yet provided).
-4. **`TELEGRAM_AGENT_CHAT_ID`** — David's numeric chat id (obtain per §5).
-5. **Rotated credentials** (per §1).
+The bot talks only to people approved in advance (agents known by the WhatsApp number on
+their GB record). Sign-up is how an unknown chat becomes an authorized agent.
 
-Until 1–3 are in place, the service runs correctly in `GUIDED_BOOST_MODE=fake` but
-cannot complete a real GB round-trip.
+**Setup:** set `TELEGRAM_BOT_TOKEN` + `TELEGRAM_WEBHOOK_SECRET`, then register the webhook:
+```bash
+curl -fsS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+  --data-urlencode "url=https://<staging-host>/webhooks/telegram" \
+  --data-urlencode "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
+```
 
----
+| Test | What to do | Expected | Real? / Safety |
+|---|---|---|---|
+| Sign-up prompt | From a non-agent chat send `/start` (also `/signup`, `/link`) | Bot replies with a **"share contact" button** only | YES. No guest data exposed. |
+| Verified link | Tap the button to share **your own** number | GB `agent-link` called; on `linked:true` a `✅ linked` reply and a registry row for this chat | YES. Needs the number on GB's roster. |
+| Forged contact refused | Share a **forwarded / typed** contact (`user_id` ≠ sender id) | `⚠️ share your OWN number` — **GB never called** | YES. Confirms a typed number cannot register. |
+| Not on roster | Share an own number that GB does not approve | `❌ not on the roster` — nothing else, no relay | YES. No reason leaked. |
 
-## 4. Deploy to staging
+**Primary agent chat id (bootstrap floor):** after the primary agent messages the bot,
+read the id out-of-band and set `TELEGRAM_AGENT_CHAT_ID`:
+```bash
+curl -fsS "https://api.telegram.org/bot<TOKEN>/getUpdates"   # result[].message.chat.id
+```
 
-1. Provision Postgres; set `DATABASE_URL`.
-2. Build & run the container (`docker/Dockerfile`, `docker-compose.yml`). Migrations
-   (`drizzle/0000–0002`) run automatically on boot. *(Docker was authored but not
-   executed in the build sandbox — the first `docker compose up --build` is its first
-   real run; validate it here.)*
-3. Set all §2 env vars in the deployment secret store. Set `GUIDED_BOOST_MODE=http`
-   only once the §7 inputs are in hand; otherwise keep `fake` to validate the non-GB path first.
-4. Confirm liveness/readiness:
-   - `GET /health` → 200 (liveness)
-   - `GET /ready` → 200 (DB reachable, migrations applied); 503 if DB down.
-
----
-
-## 5. Obtain `TELEGRAM_AGENT_CHAT_ID` (David's chat)
-
-1. David opens the bot (`t.me/<bot-username>`) and sends it any message (e.g. `/start`).
-2. Read the chat id once, out-of-band (do **not** bake the token into anything):
-   `curl "https://api.telegram.org/bot<TOKEN>/getUpdates"` → `result[].message.chat.id`.
-3. Set `TELEGRAM_AGENT_CHAT_ID` to that numeric id. The service's **agent-chat
-   allowlist** then ignores any update from a different chat (fail-closed).
+**Link-email (guest side):** when an **unrecognised** guest's inbound message contains an
+email address, the service calls `link-email`. GB decides whether it links; **nothing is
+exposed to the guest**. On `linked:true` the chat routes to the owning agent and that
+**agent** is notified. Verify with a test number whose email GB maps to an agent.
 
 ---
 
-## 5a. Temporary reply authorization for extra chats (`TELEGRAM_REPLY_CHAT_IDS`)
+## 6. Owner-based routing and fallback
 
-Use this only to let a non-agent Telegram account drive WhatsApp sends during
-end-to-end testing. It is **opt-in** and leaves the default fail-closed behavior
-unchanged when unset.
+Routing is **identify-first**: a card goes only to the chats GB routed it to
+(`routing.recipients`, resolved via the registry), **never broadcast to every agent**.
 
-**Enable**
-
-1. Obtain the extra chat's numeric id the same way as §5.
-2. In Render, set `TELEGRAM_REPLY_CHAT_IDS` to that id (comma-separated for several),
-   e.g. `TELEGRAM_REPLY_CHAT_IDS=9103421297`, and redeploy.
-3. `TELEGRAM_AGENT_CHAT_ID` (David) stays authorized automatically — this var only
-   *adds* repliers. Every reply still requires the correct webhook secret, a reply to a
-   valid inquiry card (or confirm prompt), and passes through the same correlation,
-   idempotency, and retry controls.
-
-**Identity limitation (Guided Boost):** replies from these extra chats are **not**
-attributed to David in GB. They are recorded **without** an `agent_email`, because the
-originating chat does not match the agent chat and the extra chat is not a registered GB
-agent. This is deliberate — the service never silently records another person's reply as
-David. If you need correct attribution for that person, register them as a GB agent first
-(out of scope for this temporary authorization).
-
-**Disable (restore receive-only)**
-
-1. In Render, **remove** `TELEGRAM_REPLY_CHAT_IDS` (clear the value) and redeploy.
-2. After the redeploy, only `TELEGRAM_AGENT_CHAT_ID` is authorized to reply; the
-   previously-added chats are immediately receive-only again (their updates are ignored
-   by the allowlist). No code change or data migration is required.
-3. Verify: send a message from the de-authorized chat as a reply to a card — the service
-   returns `200` and enqueues **no** WhatsApp send (confirm via logs / outbox: no
-   `wasend` job for that update).
+| Test | What to do | Expected | Real? |
+|---|---|---|---|
+| Known owner | Inbound from a guest GB reports as owned | Card delivered **only** to the owner's private chat | YES (needs live GB owner data) |
+| Unassigned | Inbound from a guest with no owner | Card to the brand's configured recipients (or admin fallback) | YES |
+| **GB outage** | Brand-new guest while GB is unreachable | Relay **waits** a few attempts for identify, then falls back to the **admin fallback chats** (`TELEGRAM_REPLY_CHAT_IDS` / `TELEGRAM_AGENT_CHAT_ID`) — **not a broadcast**; the inbound is not lost; GB record completes on recovery | YES (induce a brief GB outage) |
+| No cross-agent leak | Second agent inspects their own chat | They see only their own + their brand's unassigned guests, never another agent's | YES (needs a second agent) |
 
 ---
 
-## 6. Register webhooks (public URL required)
+## 7. Claim, takeover and release workflows
 
-- **WhatsApp (Meta App → WhatsApp → Configuration):**
-  - Callback URL: `https://<staging-host>/webhooks/whatsapp`
-  - Verify token: the value of `META_WEBHOOK_VERIFY_TOKEN`
-  - Subscribe to the `messages` field. Meta calls `GET /webhooks/whatsapp` to verify;
-    the service echoes the challenge when mode + token match.
-  - Inbound `POST`s are HMAC-verified against `META_APP_SECRET` (bad signature → 401).
-- **Telegram:**
-  `curl -X POST "https://api.telegram.org/bot<TOKEN>/setWebhook" -d url=https://<staging-host>/webhooks/telegram -d secret_token=<TELEGRAM_WEBHOOK_SECRET>`
-  The service checks the `X-Telegram-Bot-Api-Secret-Token` header (mismatch → 401) and
-  the agent-chat allowlist.
+**Reply authorization (new, registry-based):** a chat may drive sends if it is in the
+bootstrap allowlist (`TELEGRAM_AGENT_CHAT_ID` / `TELEGRAM_REPLY_CHAT_IDS`) **or** it maps
+to an **active** agent in the registry (how a chat linked via §5 becomes authorized
+without an env change or restart). Unknown/inactive chats are ignored (fail-closed), and a
+registry/DB error fails closed too.
 
----
+| Test | What to do | Expected | Real? / Safety |
+|---|---|---|---|
+| Claim on reply | Reply (reply-to the card) to an **unassigned** guest | `claim` → 200 → reply forwarded to the guest **from the business number**; ownership recorded | YES |
+| Lost race (409) | Two agents reply to the same unassigned card at once | One 200 (forwards); the other **409** → reply **not** sent, `🔒 <owner> has this guest` | YES (two agents) |
+| Not a brand agent (403) | A reply from an agent not on the brand | Reply not sent; `⚠️ not set up to reply to this guest` | YES |
+| Takeover | `/take <reason>` on another agent's card | `claim` with `reason` → ownership moves; previous owner notified by GB; **no message text forwarded** | YES |
+| Release (multi-step) | `/release <note>` on your card | GB `release` with the note, no hint → **`ask`**; bot shows the question + colleague menu; your answer (email / number / "unknown") re-calls release with the hint | YES |
+| Release placed | Answer the ask | 200 `released:true`; local ownership updated to GB's `routing`; the new recipient(s) get a `🔄 Guest handed to you` note | YES |
+| Release guards | `/release` with no note; or release when you're not the owner | Empty note → prompt for a note (no GB call); non-owner → `🔒 only the current owner can release` (local guard + GB 409) | YES |
 
-## 7. Guided Boost contract — verified; inputs needed before `GUIDED_BOOST_MODE=http`
+**Release is NOT the hand-back to the AI assistant** — that is the service's own speaking
+state and needs no GB call. Releasing changes **ownership in GB**.
 
-The adapter (`src/guidedboost/http-client.ts`) is implemented against David's actual
-schemas, base `/api/messaging/`, header `X-Lead-API-Key` on every call:
-`POST identify`, `POST messages` (inbound and outbound), `POST message-status`,
-`GET agents`, `GET activity`. The mapping is verified; what is still needed to go live:
-
-1. **Base URL** (`GUIDED_BOOST_BASE_URL`).
-2. **Scoped `X-Lead-API-Key`** (`GUIDED_BOOST_API_KEY`; read + write messaging scopes).
-3. **`GUIDED_BOOST_AGENT_EMAIL`** — David's Phase-1 agent email. Not invented: obtain it
-   from `GET /api/messaging/agents` (which also returns his Telegram `chat_id`, useful
-   for `TELEGRAM_AGENT_CHAT_ID`) or from David directly. If unset, `agent_email` is omitted
-   from outbound records.
-
-Behavior notes: GB stores each message once per `provider_message_id` (a duplicate returns
-`created:false`, treated as success); a `message-status` 404 means the message is not
-recorded yet and is retried; 400/401/403 dead-letter immediately with an alert.
-Still worth one controlled call per operation (§8) before real customer traffic.
+Pending release state survives a restart (stored in `telegram_relays`); an interrupted
+ask can be answered later. Duplicate reply webhooks are de-duplicated by the outbox
+idempotency key, so a guest never gets two copies and ownership isn't changed twice.
 
 ---
 
-## 8. Controlled validation sequence (do before customer traffic)
+## 8. Admin-only `/unassigned` and `/awaiting`
 
-1. `/health` 200 · `/ready` 200 · migrations applied.
-2. GB connectivity: one controlled `identify` against the real base URL + key returns a
-   parseable conversation/person/lead/owner/activity.
-3. Send a controlled WhatsApp message from a test handset to the business number →
-   confirm: inbound persisted, deduped, recorded in GB, relayed to Telegram with the
-   guest card (first name · trip · phone · lead owner/`unassigned`).
-4. Reply from Telegram (reply-to the relayed message) → confirm the customer receives
-   the WhatsApp reply from the **business number** (never David's number), and the
-   outbound is recorded in GB.
-5. Confirm `sent/delivered/read` status updates propagate to GB.
-6. Duplicate webhook (same Meta message id twice) → exactly one logical message/card.
-7. Multi-message POST → each message persisted/processed independently.
-8. GB 5xx (or brief outage) → the Telegram relay still reaches David; the inbound is not
-   lost; GB record completes on recovery.
-9. Reply after the 24h window → no free-form send; the attempt is recorded `failed`
-   (`window_expired_no_template`) and David gets the "⛔ Reply not sent …" notice.
-10. Inbound media (photo/voice/document) → not dropped; reference stored; David notified.
+**Setup:** grant admin by listing the agent's email in `ADMIN_AGENT_EMAILS` (applied at
+boot via the registry's `is_admin` flag; the primary agent may also be admin).
+
+| Test | What to do | Expected | Real? |
+|---|---|---|---|
+| Admin view | An **admin** agent sends `/unassigned` or `/awaiting` | `conversations` list (`unassigned=1` / `awaiting=1`); formatted list or an empty-state message | YES (live GB) |
+| Non-admin blocked | A **non-admin** agent sends the same | `🔒 That view is for admins only.` | YES |
+| `/mine` | Any authorized agent sends `/mine` | Their own guests (`conversations?agent_email=…`), or an empty-state message | YES |
+
+Optional read-only HTTP admin API (mounts only when `ADMIN_API_KEY` is set; `X-Admin-Key`,
+constant-time): `GET /admin/agents`, `GET /admin/conversations` (phones masked to last-4).
+Note: `/admin/conversations` currently reports a placeholder `assignmentState:"unassigned"`
+even when ownership is set — a known cosmetic gap (see §13), not a routing issue.
 
 ---
 
-## 9. Observability checklist
+## 9. WhatsApp inbound and outbound verification
 
-- Structured JSON logs (pino) with a correlation id threaded inbound → outbox → worker.
-- Outbox retry/backoff logged; dead-letter fires a sanitized Telegram alert.
-- `/health` (liveness) and `/ready` (DB readiness). Graceful shutdown drains in-flight
-  outbox work before closing the DB.
-- Confirm no secret appears in any log line during the §8 run.
+**Meta setup:** Meta App → WhatsApp → Configuration → Callback URL
+`https://<staging-host>/webhooks/whatsapp`, Verify token = `META_WEBHOOK_VERIFY_TOKEN`,
+subscribe to `messages`. Meta calls `GET /webhooks/whatsapp` to verify; inbound `POST`s
+are HMAC-verified against `META_APP_SECRET` (bad signature → 401).
+
+**Twilio setup (only if the number is on Twilio):** set `TWILIO_AUTH_TOKEN`,
+`PUBLIC_BASE_URL`, and (for outbound) `WHATSAPP_OUTBOUND_PROVIDER=twilio`,
+`TWILIO_ACCOUNT_SID`, `TWILIO_WHATSAPP_FROM`. Signature is validated against the URL
+rebuilt from `PUBLIC_BASE_URL`, not forwarded headers.
+
+| Test | What to do | Expected | Real? / Safety |
+|---|---|---|---|
+| Inbound | Send a controlled WhatsApp message from a **test handset** to the business number | Inbound persisted + deduped; recorded in GB; relayed to Telegram with the guest card (first name · trip · phone · owner/`unassigned`) | YES. Test handset only. |
+| Outbound | Reply from Telegram (reply-to the card) | Guest receives the reply **from the business number** (never a personal number); outbound recorded in GB | YES |
+| Status | Observe delivery receipts | `sent/delivered/read` propagate to GB; out-of-order updates don't move a status backward | YES |
+| 24h window | Reply after 24h with no template | No free-form send; recorded `failed` (`window_expired_no_template`); the agent gets a "⛔ Reply not sent" notice | YES |
+| Media | Inbound photo/voice/document | Not dropped; reference stored; agent notified | YES |
+| Dedup | Same Meta message id twice | Exactly one logical message/card | YES |
+| Provider isolation | With `WHATSAPP_INBOUND_PROVIDER` set | Only the selected provider ingests; the other quiet-acks 200 (no duplicate relay) | YES |
 
 ---
 
-## 10. Production-readiness classification (honest)
+## 10. Outbox retry, failure and recovery
 
-- **Code:** ready for staging. All Phase-1 behavior is implemented and unit/integration/
-  e2e-tested against fakes; the GB adapter matches David's verified contract.
-- **Live E2E:** **blocked** until a reachable staging host is deployed, the GB base URL, scoped key and
-  agent email are provided, `TELEGRAM_AGENT_CHAT_ID` is obtained, and
-  credentials are rotated.
-- **Production:** not until the §8 staging sequence has actually passed on real
-  providers. Do not claim production readiness before that.
+| Test | What to do | Expected | Real? |
+|---|---|---|---|
+| Transient GB error | Induce a GB 5xx/timeout on a record call | Job retried with exponential backoff; completes on recovery; the Telegram relay still reached the agent | YES (or partly observable in staging) |
+| Permanent error | A 400/401/403 from GB | Job **dead-letters** and fires a **sanitized** Telegram alert | YES |
+| Crash recovery | Restart the service mid-processing | A claimed job is reclaimed after the visibility timeout (`OUTBOX_VISIBILITY_TIMEOUT_MS`, 120s) and re-runs; nothing silently lost | YES |
+| Idempotency | Replay a webhook | No duplicate GB record, no duplicate guest message (stable idempotency keys) | Partly automated; confirm live |
+
+**Known reliability edges (operational, pre-existing — monitor):** a handler that runs
+longer than the 120s visibility timeout can be reclaimed and run concurrently; a job that
+*crashes the process* is reclaimed without incrementing `attempts`, so it won't
+dead-letter. There are no backlog/stale-job metrics yet — alerting is per-dead-letter only.
+
+---
+
+## 11. Security checks and secret handling
+
+| Check | Expected |
+|---|---|
+| Telegram webhook secret | Missing/wrong `X-Telegram-Bot-Api-Secret-Token` → 401; constant-time compare; route mounts only when the secret is set |
+| Meta signature | Bad HMAC → 401; route mounts only when `META_APP_SECRET` is set |
+| Twilio signature | Fails closed on missing token/signature; URL rebuilt from `PUBLIC_BASE_URL` |
+| Reply authorization | Only bootstrap-allowlisted or active-registry chats drive sends; unknown/inactive rejected; a typed/forwarded number can't register (§5); chat-id collisions don't transfer privilege |
+| Admin gating | `/unassigned`,`/awaiting` require `is_admin`; no self-grant path; `/admin` HTTP API fail-closed |
+| Link-email privacy | An email is **not** identity; GB decides; nothing about a lead/trip/owner is exposed to the guest on any outcome |
+| No secrets in logs | During the whole run, confirm no token/key/full phone number appears in any log line (alerter sanitizes; admin masks phones) |
+| `DATABASE_URL` isolation | Points at the service's **own** DB, never the CRM's |
+| GB mode | `GUIDED_BOOST_MODE=http` active (no fake-client warning in logs) |
+
+Never bake a bot token or API key into a URL, screenshot, or committed file. Rotate
+anything exposed (§1).
+
+---
+
+## 12. Troubleshooting, expected results, and results checklist
+
+**Common issues**
+
+| Symptom | Likely cause |
+|---|---|
+| All GB writes silently missing; boot log warns "FAKE in-memory stub" | `GUIDED_BOOST_MODE` not `http` |
+| Boot fails: "GUIDED_BOOST_MODE=http requires a base URL/API key" | base URL or key missing in http mode |
+| Telegram route 401 | `X-Telegram-Bot-Api-Secret-Token` ≠ `TELEGRAM_WEBHOOK_SECRET` |
+| Telegram agent can't reply | chat not in bootstrap allowlist and not an active registry agent — complete §5 sign-up, or set `TELEGRAM_REPLY_CHAT_IDS` |
+| `/unassigned` says "admins only" for the right person | email not in `ADMIN_AGENT_EMAILS` at boot |
+| claim/release/link-email/conversations → 403 or 404 | GB key lacks scope, or the endpoint isn't deployed on GB — confirm with David (§3) |
+| `/ready` 503 | DB unreachable or migrations not applied |
+| Guest gets no card | routing unresolved and no admin fallback configured; or identify still pending |
+
+**Deploy + bring-up commands** (placeholders are set via env/secrets — never inline real values):
+```bash
+npm ci
+npm run build
+# Standalone migration run (migrations also run automatically on boot): applies drizzle/0000–0004
+DATABASE_URL="postgres://<user>:<pass>@<host>:5432/<db>" npm run db:migrate
+npm start
+curl -fsS https://<staging-host>/health   # 200 {"status":"ok"} (liveness)
+curl -fsS https://<staging-host>/ready     # 200 (DB reachable + migrations applied); 503 if DB down
+```
+
+**Results checklist — record the ACTUAL outcome (do not pre-fill).**
+
+| # | Item | Config in place? | Live run done? | Result (PASS/FAIL/blocked) | Notes |
+|---|---|---|---|---|---|
+| 1 | Host up; `/health` 200; `/ready` 200 | ☐ | ☐ | | |
+| 2 | Migration `0004`: 5 routing columns present | ☐ | ☐ | | |
+| 3 | `GUIDED_BOOST_MODE=http` active (no fake warning) | ☐ | ☐ | | |
+| 4 | `identify` live — parseable response | ☐ | ☐ | | |
+| 5 | `agent-link` live — link / not-linked | ☐ | ☐ | | |
+| 6 | `relay-messages` live — recorded | ☐ | ☐ | | |
+| 7 | `claim` live — 200 win | ☐ | ☐ | | |
+| 8 | `claim` live — 409 lost race (two agents) | ☐ | ☐ | | |
+| 9 | `release` live — ask → placed | ☐ | ☐ | | |
+| 10 | `conversations` live — mine/unassigned/awaiting | ☐ | ☐ | | |
+| 11 | `link-email` live — linked / not, nothing leaked | ☐ | ☐ | | |
+| 12 | Sign-up (/start + own contact); forged refused | ☐ | ☐ | | |
+| 13 | Owner routing; no cross-agent leak | ☐ | ☐ | | |
+| 14 | GB-outage fallback to admins (no broadcast) | ☐ | ☐ | | |
+| 15 | Admin vs non-admin views | ☐ | ☐ | | |
+| 16 | WhatsApp inbound → card | ☐ | ☐ | | |
+| 17 | WhatsApp outbound from business number | ☐ | ☐ | | |
+| 18 | Status propagation; 24h-window; media | ☐ | ☐ | | |
+| 19 | Outbox retry / dead-letter / crash recovery | ☐ | ☐ | | |
+| 20 | No secrets/PII in logs; DB isolated | ☐ | ☐ | | |
+
+---
+
+## 13. Honest readiness classification
+
+- **Code:** staging-ready. Dec 21 contract implemented; 406 automated tests + lint + build
+  green **against fakes/mocks**.
+- **Live Guided Boost:** **NOT verified.** The endpoints added since Phase 1
+  (`agent-link`, `relay-messages`, `claim`, `release`, `conversations`, `link-email`, and
+  `trips`/`knowledge`/`conversation-facts`) have never run against the real GB. Verifying
+  them (§4) is a prerequisite, and must confirm GB has deployed and scoped them.
+- **Live transport:** **NOT verified.** WhatsApp/Telegram E2E needs a reachable host and
+  real credentials.
+- **Production:** **not** until the §12 checklist passes on real providers. Passing
+  automated tests is necessary, not sufficient.
+
+**Known gaps to track (non-blocking):** `/admin/conversations` returns a placeholder
+assignment state; no backlog/stale-job metrics; the two outbox reliability edges in §10;
+reply authorization keeps a static bootstrap allowlist as a floor (by design).
