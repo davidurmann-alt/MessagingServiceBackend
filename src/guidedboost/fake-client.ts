@@ -153,7 +153,8 @@ export class FakeGuidedBoostClient implements GuidedBoostClient {
       owner,
       alsoAssigned: 0,
       ...(already ? { already: true } : {}),
-      ...(req.reason && existing ? { takenFrom: existing, previousNotified: true } : {}),
+      // Mirrors GB: taken_from is a string naming the previous owner.
+      ...(req.reason && existing ? { takenFrom: existing.name, previousNotified: true } : {}),
     };
   }
 

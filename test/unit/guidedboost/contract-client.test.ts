@@ -75,14 +75,39 @@ describe('claim', () => {
     const r = await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test' });
     expect(r.already).toBe(true);
   });
-  it('takeover with reason -> taken_from + previous_notified', async () => {
+  // GB (origin/main ClaimResult) sends taken_from as `string | null`.
+  it('takeover: taken_from as a STRING (GB shape) is kept as the previous owner', async () => {
     const scope = gb().post('/api/messaging/claim', { conversation_id: 'c:HW', agent_email: 'sue@hw.test', reason: 'mine from Oct' })
       .reply(200, { claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' },
-        taken_from: { name: 'Rafael', email: 'rafael@hw.test' }, previous_notified: true });
+        taken_from: 'Rafael', previous_notified: true, also_assigned: 0 });
     const r = await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test', reason: 'mine from Oct' });
-    expect(r.takenFrom).toEqual({ name: 'Rafael', email: 'rafael@hw.test' });
+    expect(r.takenFrom).toBe('Rafael');
     expect(r.previousNotified).toBe(true);
+    expect(r.owner).toEqual({ name: 'Sue', email: 'sue@hw.test' }); // ownership parse unchanged
     scope.done();
+  });
+  it('takeover: taken_from null stays null', async () => {
+    gb().post('/api/messaging/claim').reply(200, { claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, taken_from: null, previous_notified: false });
+    const r = await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test', reason: 'r' });
+    expect(r.takenFrom).toBeNull();
+    expect(r.previousNotified).toBe(false);
+  });
+  it('takeover: a legacy object taken_from is reduced to its name (else email)', async () => {
+    gb().post('/api/messaging/claim').reply(200, { claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, taken_from: { name: 'Rafael', email: 'rafael@hw.test' } });
+    expect((await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test', reason: 'r' })).takenFrom).toBe('Rafael');
+    gb().post('/api/messaging/claim').reply(200, { claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, taken_from: { email: 'rafael@hw.test' } });
+    expect((await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test', reason: 'r' })).takenFrom).toBe('rafael@hw.test');
+  });
+  it('takeover: empty/malformed taken_from becomes null (never throws)', async () => {
+    for (const bad of ['', 42, {}, []]) {
+      gb().post('/api/messaging/claim').reply(200, { claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, taken_from: bad });
+      expect((await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test', reason: 'r' })).takenFrom).toBeNull();
+    }
+  });
+  it('no taken_from key -> takenFrom absent (ordinary claim)', async () => {
+    gb().post('/api/messaging/claim').reply(200, { claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, also_assigned: 0 });
+    const r = await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'sue@hw.test' });
+    expect('takenFrom' in r).toBe(false);
   });
   it('403 (not on team / wrong brand) is thrown and not retryable', async () => {
     gb().post('/api/messaging/claim').reply(403, { error: 'not an agent' });

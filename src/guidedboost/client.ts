@@ -264,8 +264,11 @@ export interface ClaimResult {
   already?: boolean;
   /** On a lost claim (409): why. */
   why?: 'owned' | 'reserved' | 'call' | 'held';
-  /** On a takeover: the agent taken from, and whether they were notified. */
-  takenFrom?: Owner | null;
+  /**
+   * On a takeover: who the guest was taken from, as GB sends it — a string naming the previous owner
+   * (GB `ClaimResult.taken_from: string | null`), or null. Whether they were notified follows.
+   */
+  takenFrom?: string | null;
   previousNotified?: boolean;
   error?: string;
 }

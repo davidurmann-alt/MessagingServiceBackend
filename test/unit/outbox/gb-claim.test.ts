@@ -76,13 +76,25 @@ describe('makeGbClaim', () => {
   });
 
   it('takeover (mode=take): claims with a reason, confirms to the agent, never forwards', async () => {
-    x.claimGuest.mockResolvedValue({ claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, takenFrom: { name: 'Rafael', email: 'rafael@hw.test' }, previousNotified: true });
+    // GB sends taken_from as a string naming the previous owner.
+    x.claimGuest.mockResolvedValue({ claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, takenFrom: 'Rafael', previousNotified: true });
     const takeJob = { payload: { ...payload, text: '/take mine from October', mode: 'take', reason: 'mine from October' }, attempts: 0 } as unknown as OutboxJob;
     await makeGbClaim(x.d)(takeJob);
     expect(x.claimGuest).toHaveBeenCalledWith(expect.objectContaining({ reason: 'mine from October' }));
     expect(x.enqueue).not.toHaveBeenCalled(); // a takeover is a command, not a forwarded message
     expect(x.send.mock.calls[0]![1]).toMatch(/you now have this guest/i);
-    expect(x.send.mock.calls[0]![1]).toMatch(/Rafael/);
+    expect(x.send.mock.calls[0]![1]).toMatch(/taken from Rafael, who was notified/);
+    // ownership persistence unchanged by the taken_from fix
+    expect(x.d.conversations.setRouting).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ ownerEmail: 'sue@hw.test', assignmentState: 'assigned' }));
+  });
+
+  it('takeover with taken_from null: still confirms, just without naming anyone', async () => {
+    x.claimGuest.mockResolvedValue({ claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' }, takenFrom: null, previousNotified: false });
+    const takeJob = { payload: { ...payload, mode: 'take', reason: 'mine' }, attempts: 0 } as unknown as OutboxJob;
+    await makeGbClaim(x.d)(takeJob);
+    expect(x.send.mock.calls[0]![1]).toMatch(/you now have this guest/i);
+    expect(x.send.mock.calls[0]![1]).not.toMatch(/taken from/);
+    expect(x.enqueue).not.toHaveBeenCalled();
   });
 
   it('takeover with an empty reason still forces a reason to GB', async () => {

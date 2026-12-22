@@ -100,7 +100,7 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
       }
       if (isTakeover) {
         // A takeover is a command, not a message: confirm to the agent, never forward "/take ..." text.
-        const from = claim.takenFrom?.name ?? claim.takenFrom?.email;
+        const from = claim.takenFrom;
         await deps.telegram.send(
           p.replyChatId,
           `✅ You now have this guest${from ? ` (taken from ${from}, who was notified)` : ''}. Reply to their card to message them.`,

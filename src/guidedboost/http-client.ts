@@ -158,6 +158,18 @@ function parseAgentRefs(v: unknown): AgentRef[] {
   return out;
 }
 
+/**
+ * claim `taken_from`. Guided Boost sends a string naming the previous owner (or null). An object
+ * `{ name, email }` is also accepted for safety and reduced to its name (else email). Anything
+ * else (empty string, number, malformed object) is null — never a crash.
+ */
+function parseTakenFrom(v: unknown): string | null {
+  const s = str(v);
+  if (s !== undefined) return s;
+  if (isObj(v)) return str(v.name) ?? str(v.email) ?? null;
+  return null;
+}
+
 function parseOwner(v: unknown): Owner | null {
   if (!isObj(v)) return null;
   const email = str(v.email);
@@ -542,7 +554,7 @@ function makeWire(opts: HttpGuidedBoostOpts) {
         ...(num(o.also_assigned) !== undefined ? { alsoAssigned: num(o.also_assigned) } : {}),
         ...(bool(o.already) !== undefined ? { already: bool(o.already) } : {}),
         ...(why === 'owned' || why === 'reserved' || why === 'call' || why === 'held' ? { why } : {}),
-        ...('taken_from' in o ? { takenFrom: parseOwner(o.taken_from) } : {}),
+        ...('taken_from' in o ? { takenFrom: parseTakenFrom(o.taken_from) } : {}),
         ...(bool(o.previous_notified) !== undefined ? { previousNotified: bool(o.previous_notified) } : {}),
         ...(str(o.error) ? { error: str(o.error) } : {}),
       };
