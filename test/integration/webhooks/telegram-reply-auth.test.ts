@@ -64,7 +64,8 @@ beforeEach(async () => {
 
 const rows = async (table: string) =>
   ((await h.db.execute(sql.raw(`select * from ${table}`))) as unknown as { rows: Record<string, any>[] }).rows;
-const waJobs = async () => (await rows('outbox')).filter((r) => r.type === 'wa_send_outbound');
+// A reply now enqueues the claim gate (gb_claim), which forwards to wa_send_outbound after a won claim.
+const waJobs = async () => (await rows('outbox')).filter((r) => r.type === 'gb_claim');
 const post = (app: FastifyInstance, message: Record<string, unknown>, chatId: number, updateId = 1) =>
   app.inject({
     method: 'POST',

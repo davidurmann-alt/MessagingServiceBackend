@@ -40,6 +40,19 @@ describe('relay fan-out to multiple recipients', () => {
     expect(new Set(relays.map((r) => r.source_message_id)).size).toBe(1);
   });
 
+  it('logs each delivered card to the GB relay transcript (to_agent/card), idempotently', async () => {
+    s.gb.relayLog.length = 0; // fake GB persists across the file; measure only this message
+    await enqueue();
+    await s.drain(5);
+    const cardLogs = s.gb.relayLog.filter((r) => r.direction === 'to_agent' && r.kind === 'card');
+    expect(cardLogs).toHaveLength(2); // one per recipient
+    expect(new Set(cardLogs.map((r) => r.chatId))).toEqual(new Set([CHAT, SECOND]));
+    // a replay of the relay job must not double-log (enqueue idempotency key on chat+telegram message id)
+    await s.h.db.execute(sql`update outbox set state = 'pending' where type = 'relay_to_telegram'`);
+    await s.drain(5);
+    expect(s.gb.relayLog.filter((r) => r.direction === 'to_agent' && r.kind === 'card')).toHaveLength(2);
+  });
+
   it("enriches every recipient's card", async () => {
     await enqueue();
     await s.drain(5);

@@ -1,0 +1,107 @@
+import type { AgentsRepo } from '../db/agents.repo.js';
+import type { GuidedBoostClient } from '../guidedboost/client.js';
+import type { TelegramInbound } from '../providers/telegram/types.js';
+
+/** Minimal logger surface (pino and Fastify's base logger both satisfy this). */
+type WarnLogger = { warn: (obj: Record<string, unknown>, msg?: string) => void };
+
+/** The Telegram methods sign-up needs. Kept narrow so tests can stub without the full provider. */
+export interface SignupTelegram {
+  sendContactRequest(chatId: number | string, text: string): Promise<{ messageId: number }>;
+  sendRemovingKeyboard(chatId: number | string, text: string): Promise<{ messageId: number }>;
+}
+
+export interface AgentSignupDeps {
+  telegram: SignupTelegram;
+  gb: Pick<GuidedBoostClient, 'linkAgent'>;
+  /** Optional local registry cache. On a successful link the agent's chat mapping is upserted here. */
+  agents?: AgentsRepo;
+  logger?: WarnLogger;
+}
+
+const SIGNUP_COMMAND = /^\/(start|signup|link)\b/i;
+
+/** True when this update is part of the sign-up flow (a contact share, or a /start|/signup|/link command). */
+export function isSignupTrigger(inbound: TelegramInbound): boolean {
+  if (inbound.contact) return true;
+  const text = inbound.text?.trim() ?? '';
+  return SIGNUP_COMMAND.test(text);
+}
+
+/**
+ * Agent sign-up over Telegram. Runs for ANY chat (a new agent is not reply-authorized yet):
+ * - a /start|/signup|/link command prompts the agent to share their own number;
+ * - a contact share is accepted ONLY when it is the sender's own contact (contact.user_id === from.id),
+ *   which is Telegram's vouch that the number belongs to the person pressing the button;
+ * - the verified number is sent to Guided Boost (agent-link), the single source of truth for the roster;
+ * - on linked:true the chat↔agent mapping is cached locally (collision-safe) for routing.
+ *
+ * Returns true when the update was handled as sign-up. Never logs the phone number.
+ */
+export async function handleAgentSignup(deps: AgentSignupDeps, inbound: TelegramInbound): Promise<boolean> {
+  const chatId = inbound.chatId;
+
+  if (inbound.contact) {
+    const c = inbound.contact;
+    // Require the sender's OWN contact. A forwarded/third-party contact has no user_id or a different one.
+    if (c.userId === undefined || inbound.fromId === undefined || c.userId !== inbound.fromId) {
+      await deps.telegram.sendRemovingKeyboard(
+        chatId,
+        '⚠️ Please tap the button to share your OWN number. Forwarded contacts cannot be linked.',
+      );
+      return true;
+    }
+
+    let linked: Awaited<ReturnType<GuidedBoostClient['linkAgent']>>;
+    try {
+      linked = await deps.gb.linkAgent({ phone: c.phoneNumber, chatId: String(chatId) });
+    } catch (err) {
+      deps.logger?.warn({ event: 'agent_link_failed', chatId, err: (err as Error).message }, 'agent-link call failed');
+      await deps.telegram.sendRemovingKeyboard(
+        chatId,
+        "⚠️ Couldn't verify your number right now. Please try again in a moment.",
+      );
+      return true;
+    }
+
+    if (linked.linked) {
+      if (linked.agent && deps.agents) {
+        try {
+          await deps.agents.upsertFromGb({
+            agentEmail: linked.agent.agent_email,
+            displayName: linked.agent.name ?? null,
+            // GB's chat_id if it echoed one, else the chat that just linked.
+            telegramChatId: linked.agent.chat_id || String(chatId),
+            brands: linked.agent.brands ?? null,
+            active: linked.agent.enabled,
+          });
+        } catch (err) {
+          deps.logger?.warn(
+            { event: 'agent_link_cache_failed', chatId, err: (err as Error).message },
+            'linked in GB but local registry upsert failed (non-fatal)',
+          );
+        }
+      }
+      const who = linked.agent?.name ? ` ${linked.agent.name}` : '';
+      await deps.telegram.sendRemovingKeyboard(
+        chatId,
+        `✅ You're linked${who}. Guest messages for your brands will arrive here.`,
+      );
+      return true;
+    }
+
+    // linked:false — no reason is leaked (GB deliberately withholds it).
+    await deps.telegram.sendRemovingKeyboard(
+      chatId,
+      "❌ That number isn't on the agent roster. Ask an admin to add you in Guided Boost, then try again.",
+    );
+    return true;
+  }
+
+  // A sign-up command: prompt for the contact share.
+  await deps.telegram.sendContactRequest(
+    chatId,
+    '👋 To receive guest messages, share the phone number registered for you in Guided Boost. Tap the button below.',
+  );
+  return true;
+}

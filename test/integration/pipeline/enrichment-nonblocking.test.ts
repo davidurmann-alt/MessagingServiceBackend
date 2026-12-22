@@ -24,6 +24,7 @@ describe('gb chain', () => {
       gbPersonId: 'p1',
       gbConversationId: 'c1',
       gbLeadId: 'l1',
+      owner: { name: 'Dana', email: 'dana@example.test' },
       leadOwner: 'Dana',
       trip: 'Everest',
       guestFirstName: 'Sam',

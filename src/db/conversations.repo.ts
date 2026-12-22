@@ -54,4 +54,28 @@ export class ConversationsRepo {
       .set({ ...refs, updatedAt: new Date() })
       .where(eq(conversations.id, id));
   }
+
+  /** Persist owner-based routing from a GB identify. Ownership is sticky across messages. */
+  async setRouting(
+    id: string,
+    r: {
+      ownerEmail: string | null;
+      ownerName: string | null;
+      assignmentState: 'assigned' | 'unassigned' | null;
+      routingTo: string | null;
+      routingRecipients: { agentEmail: string; name: string }[] | null;
+    },
+  ): Promise<void> {
+    await this.db
+      .update(conversations)
+      .set({
+        ownerEmail: r.ownerEmail,
+        ownerName: r.ownerName,
+        assignmentState: r.assignmentState,
+        routingTo: r.routingTo,
+        routingRecipients: r.routingRecipients,
+        updatedAt: new Date(),
+      })
+      .where(eq(conversations.id, id));
+  }
 }

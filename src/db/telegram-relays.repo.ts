@@ -9,7 +9,7 @@ export interface NewRelay {
   telegramMessageId: string;
   conversationId: string;
   sourceMessageId?: string | null;
-  kind: 'relay' | 'pending_confirm';
+  kind: 'relay' | 'pending_confirm' | 'pending_release';
   draftText?: string | null;
 }
 
@@ -81,5 +81,25 @@ export class TelegramRelaysRepo {
     draftText: string;
   }): Promise<void> {
     await this.insert({ ...r, kind: 'pending_confirm' });
+  }
+
+  /**
+   * A pending release prompt. `draftText` holds a JSON blob { note, agents } so the agent's answer to
+   * the GB "whose guest is this?" question can be mapped back to the note and the colleague candidates.
+   */
+  async insertPendingRelease(r: {
+    telegramChatId: string;
+    telegramMessageId: string;
+    conversationId: string;
+    note: string;
+    agents: { agentEmail: string; name: string }[];
+  }): Promise<void> {
+    await this.insert({
+      telegramChatId: r.telegramChatId,
+      telegramMessageId: r.telegramMessageId,
+      conversationId: r.conversationId,
+      kind: 'pending_release',
+      draftText: JSON.stringify({ note: r.note, agents: r.agents }),
+    });
   }
 }

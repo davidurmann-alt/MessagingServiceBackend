@@ -23,6 +23,10 @@ export type OutboxType =
   | 'gb_record_inbound'
   | 'gb_record_outbound'
   | 'gb_update_status'
+  | 'gb_relay_log'
+  | 'gb_claim'
+  | 'gb_release'
+  | 'gb_link_email'
   | 'wa_send_outbound';
 
 export type OutboxState = 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'dead';
@@ -79,6 +83,14 @@ export const conversations = pgTable(
     gbConversationId: text('gb_conversation_id'),
     latestGbLeadId: text('latest_gb_lead_id'),
     lastInboundAt: ts('last_inbound_at'),
+    // Owner-based routing (from GB identify). Nullable until the first successful identify.
+    // ownerEmail/ownerName: the assigned agent, when any. assignmentState: 'unassigned' | 'assigned'.
+    // routingTo: GB's routing.to ('brand_agents' | 'owner' | 'admins'). routingRecipients: [{agentEmail,name}].
+    ownerEmail: text('owner_email'),
+    ownerName: text('owner_name'),
+    assignmentState: text('assignment_state'),
+    routingTo: text('routing_to'),
+    routingRecipients: jsonb('routing_recipients'),
     createdAt: ts('created_at').notNull().defaultNow(),
     updatedAt: ts('updated_at').notNull().defaultNow(),
   },

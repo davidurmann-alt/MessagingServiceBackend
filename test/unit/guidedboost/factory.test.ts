@@ -11,6 +11,32 @@ describe('createGuidedBoostClient', () => {
   it('fake mode', () => {
     expect(createGuidedBoostClient(cfg({}))).toBeInstanceOf(FakeGuidedBoostClient);
   });
+  it('warns (non-prod) when the fake client is selected, so a silent no-op GB is visible', () => {
+    const logs: { level: string; detail: Record<string, unknown>; msg?: string }[] = [];
+    const logger = {
+      warn: (detail: Record<string, unknown>, msg?: string) => logs.push({ level: 'warn', detail, msg }),
+      error: (detail: Record<string, unknown>, msg?: string) => logs.push({ level: 'error', detail, msg }),
+    };
+    createGuidedBoostClient(cfg({ NODE_ENV: 'development' }), logger);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]!.level).toBe('warn');
+    expect(logs[0]!.msg).toMatch(/nothing is written to Guided Boost/i);
+  });
+  it('ESCALATES to error when the fake client is selected in production', () => {
+    const logs: { level: string }[] = [];
+    const logger = {
+      warn: () => logs.push({ level: 'warn' }),
+      error: () => logs.push({ level: 'error' }),
+    };
+    createGuidedBoostClient(cfg({ NODE_ENV: 'production' }), logger);
+    expect(logs).toEqual([{ level: 'error' }]);
+  });
+  it('http mode never warns about a fake client', () => {
+    const logs: string[] = [];
+    const logger = { warn: () => logs.push('warn'), error: () => logs.push('error') };
+    createGuidedBoostClient(cfg({ GUIDED_BOOST_MODE: 'http', GUIDED_BOOST_BASE_URL: 'http://x', GUIDED_BOOST_API_KEY: 'k', NODE_ENV: 'production' }), logger);
+    expect(logs).toHaveLength(0);
+  });
   it('http mode with baseUrl+apiKey returns the http client', () => {
     const c = createGuidedBoostClient(cfg({ GUIDED_BOOST_MODE: 'http', GUIDED_BOOST_BASE_URL: 'http://x', GUIDED_BOOST_API_KEY: 'k' }));
     expect(c).toBeInstanceOf(HttpGuidedBoostClient);

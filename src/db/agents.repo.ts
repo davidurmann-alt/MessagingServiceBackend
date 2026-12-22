@@ -45,6 +45,33 @@ export class AgentsRepo {
   }
 
   /**
+   * Resolve agent emails to their ACTIVE Telegram chat ids, preserving the input order and dropping
+   * emails with no active chat mapping. Used to route a guest card to routing.recipients' private chats.
+   */
+  async findActiveChatIdsByEmails(emails: string[]): Promise<string[]> {
+    const wanted = emails.filter((e) => e);
+    if (wanted.length === 0) return [];
+    const rows = await this.db
+      .select({ agentEmail: agents.agentEmail, chatId: agents.telegramChatId, active: agents.active })
+      .from(agents)
+      .where(inArray(agents.agentEmail, wanted));
+    const chatByEmail = new Map<string, string>();
+    for (const r of rows) {
+      if (r.active && r.chatId) chatByEmail.set(r.agentEmail, r.chatId);
+    }
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const email of wanted) {
+      const chat = chatByEmail.get(email);
+      if (chat && !seen.has(chat)) {
+        seen.add(chat);
+        out.push(chat);
+      }
+    }
+    return out;
+  }
+
+  /**
    * Upsert one agent from the GB roster, keyed on agent_email.
    *
    * chat-id collision policy (no auto-transfer): if `telegramChatId` is already held by a different

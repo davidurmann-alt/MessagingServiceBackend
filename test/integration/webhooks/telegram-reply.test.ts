@@ -50,7 +50,8 @@ beforeEach(async () => {
 
 const rows = async (table: string) =>
   ((await h.db.execute(sql.raw(`select * from ${table}`))) as unknown as { rows: Record<string, any>[] }).rows;
-const jobs = async () => (await rows('outbox')).filter((r) => r.type === 'wa_send_outbound');
+// A reply now enqueues the claim gate (gb_claim); it forwards to wa_send_outbound only after a won claim.
+const jobs = async () => (await rows('outbox')).filter((r) => r.type === 'gb_claim');
 const post = (message: Record<string, unknown>, secret: string = SECRET, updateId = 1, chatId = CHAT) =>
   app.inject({
     method: 'POST',
@@ -84,8 +85,8 @@ describe('POST /webhooks/telegram', () => {
     expect(r.statusCode).toBe(200);
     const j = await jobs();
     expect(j).toHaveLength(1);
-    expect(j[0].payload).toMatchObject({ conversationId: c, text: 'hello guest', correlationId: expect.any(String) });
-    expect(j[0].idempotency_key).toBe(`wasend:tg:${CHAT}:2`);
+    expect(j[0].payload).toMatchObject({ conversationId: c, text: 'hello guest', replyChatId: String(CHAT), telegramMessageId: '2', correlationId: expect.any(String) });
+    expect(j[0].idempotency_key).toBe(`claim:tg:${CHAT}:2`);
     expect(sent).toHaveLength(0);
   });
 

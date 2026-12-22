@@ -56,7 +56,9 @@ describe('process_inbound_whatsapp', () => {
 
   it('relays a full card with pending/unassigned placeholders', async () => {
     await enqueue();
-    await s.drain(2);
+    // Identify-first routing: the relay waits for identify to resolve routing, then uses the admin
+    // fallback for this unassigned guest. Drain enough rounds to cover process -> identify -> relay.
+    await s.drain(6);
     expect(s.telegram.sends).toHaveLength(1);
     const card = s.telegram.sends[0]!.text;
     expect(card).toContain('Guest — pending');
@@ -69,7 +71,7 @@ describe('process_inbound_whatsapp', () => {
   it('relays media-only messages via describeMedia and records them', async () => {
     const media = { type: 'image', id: 'm1' };
     await enqueue(inbound({ text: undefined, media }));
-    await s.drain(3);
+    await s.drain(6);
     expect(s.telegram.sends[0]!.text).toContain(describeMedia(media));
     const msgs = await s.q('select * from messages');
     expect(msgs).toHaveLength(1);

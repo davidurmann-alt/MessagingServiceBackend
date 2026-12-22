@@ -7,6 +7,7 @@ import { twilioWhatsappStatusRoutes } from './webhooks/twilio-whatsapp-status.js
 import { telegramWebhookRoutes } from './webhooks/telegram.js';
 import { adminRoutes } from './admin/routes.js';
 import type { AgentsRepo } from '../db/agents.repo.js';
+import type { GuidedBoostClient } from '../guidedboost/client.js';
 import type { ConversationsRepo } from '../db/conversations.repo.js';
 import type { TelegramRelaysRepo } from '../db/telegram-relays.repo.js';
 import type { TelegramProvider } from '../providers/telegram/provider.js';
@@ -45,6 +46,10 @@ export interface AppDeps {
   agentChatId?: string;
   /** Reply-authorized chats (incl. the agent). When set, supersedes agentChatId for the allowlist. */
   replyChatIds?: string[];
+  /** Guided Boost client. Enables Telegram agent sign-up (agent-link) and the `/mine` command. */
+  gb?: GuidedBoostClient;
+  /** Primary agent email (GUIDED_BOOST_AGENT_EMAIL), for resolving the `/mine` caller. */
+  agentEmail?: string;
 }
 
 export function buildApp(deps: AppDeps): FastifyInstance {
@@ -130,6 +135,21 @@ export function buildApp(deps: AppDeps): FastifyInstance {
         outboxRepo: deps.outboxRepo,
         agentChatId: deps.agentChatId,
         replyChatIds: deps.replyChatIds,
+        // `/mine` command: list the agent's guests. Needs GB + the registry to resolve the caller.
+        ...(deps.gb ? { gb: deps.gb } : {}),
+        ...(deps.agentsRepo ? { agents: deps.agentsRepo } : {}),
+        ...(deps.agentEmail ? { agentEmail: deps.agentEmail } : {}),
+        // Agent sign-up over Telegram. Mounts when GB is available; agent-link is the roster authority.
+        ...(deps.gb
+          ? {
+              signup: {
+                telegram: deps.telegramProvider,
+                gb: deps.gb,
+                ...(deps.agentsRepo ? { agents: deps.agentsRepo } : {}),
+                logger: deps.logger,
+              },
+            }
+          : {}),
       }),
     );
   }

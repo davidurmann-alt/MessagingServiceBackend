@@ -3,6 +3,7 @@ import type { MessagesRepo } from '../../db/messages.repo.js';
 import type { AgentsRepo } from '../../db/agents.repo.js';
 import type { GuidedBoostClient } from '../../guidedboost/client.js';
 import type { OutboxHandler } from '../registry.js';
+import { resolveReplyingAgentEmail } from './resolve-agent-email.js';
 
 export interface GbRecordOutboundDeps {
   conversations: ConversationsRepo;
@@ -42,31 +43,12 @@ export function makeGbRecordOutbound(deps: GbRecordOutboundDeps): OutboxHandler 
     // Identify hasn't resolved the GB conversation yet: throw so the outbox retries.
     if (!convo?.gbConversationId) throw new Error('gb_record_outbound: gb conversation not resolved yet');
     // Attribution (M1): resolve the replying Telegram chat to a REGISTERED agent and use that agent's
-    // email, so each agent's outbound messages are attributed to their own CRM identity.
-    //   1. If the reply chat maps to an active registered agent -> that agent's email.
-    //   2. Else, back-compat: attribute the override/discovered PRIMARY email only when the reply came
-    //      from the primary chat (or is an unknown/non-reply flow). This preserves David's attribution
-    //      even before the registry is populated, or if GB sync is unavailable.
-    //   3. Otherwise (unknown / inactive / unauthorized chat) -> anonymous (no agent email).
-    let agentEmail: string | undefined;
-    if (p.replyChatId && deps.agents) {
-      try {
-        const agent = await deps.agents.findByChatId(String(p.replyChatId));
-        if (agent?.active) agentEmail = agent.agentEmail;
-      } catch {
-        agentEmail = undefined; // registry lookup failure must not block recording; fall through
-      }
-    }
-    if (!agentEmail) {
-      const fromPrimaryAgent =
-        !p.replyChatId || !deps.agentChatId || String(p.replyChatId) === String(deps.agentChatId);
-      if (fromPrimaryAgent) {
-        agentEmail = deps.agentEmail;
-        if (!agentEmail && deps.resolveAgentEmail) {
-          try { agentEmail = await deps.resolveAgentEmail(); } catch { agentEmail = undefined; }
-        }
-      }
-    }
+    // email, so each agent's outbound messages are attributed to their own CRM identity. Shared with the
+    // claim gate so a reply is claimed and recorded under the SAME resolved identity.
+    const agentEmail = await resolveReplyingAgentEmail(
+      { ...(deps.agents ? { agents: deps.agents } : {}), ...(deps.agentEmail ? { agentEmail: deps.agentEmail } : {}), ...(deps.resolveAgentEmail ? { resolveAgentEmail: deps.resolveAgentEmail } : {}), ...(deps.agentChatId ? { agentChatId: deps.agentChatId } : {}) },
+      p.replyChatId,
+    );
     const r = await deps.gb.recordOutboundMessage({
       conversationId: convo.gbConversationId,
       leadId: convo.latestGbLeadId ?? undefined,

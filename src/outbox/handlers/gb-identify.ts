@@ -2,6 +2,7 @@ import type { ConversationsRepo } from '../../db/conversations.repo.js';
 import type { GuidedBoostClient } from '../../guidedboost/client.js';
 import type { OutboxRepo } from '../repo.js';
 import type { OutboxHandler } from '../registry.js';
+import { firstEmailIn } from './gb-link-email.js';
 
 export interface GbIdentifyDeps {
   conversations: ConversationsRepo;
@@ -32,6 +33,15 @@ export function makeGbIdentify(deps: GbIdentifyDeps): OutboxHandler {
       gbConversationId: r.gbConversationId,
       latestGbLeadId: r.gbLeadId,
     });
+    // Persist owner-based routing so relay_to_telegram targets the right chats (never a broadcast).
+    // Ownership is sticky: a later message reuses this until GB re-routes it.
+    await deps.conversations.setRouting(p.conversationId, {
+      ownerEmail: r.owner?.email ?? null,
+      ownerName: r.owner?.name ?? null,
+      assignmentState: r.owner ? 'assigned' : 'unassigned',
+      routingTo: r.routing?.to ?? null,
+      routingRecipients: r.routing?.recipients ?? null,
+    });
     await deps.outbox.enqueue({
       type: 'gb_record_inbound',
       idempotencyKey: `gbrec-in:${p.messageId}`,
@@ -48,5 +58,17 @@ export function makeGbIdentify(deps: GbIdentifyDeps): OutboxHandler {
         guestFirstName: r.guestFirstName,
       },
     });
+    // Unrecognised guest who supplied an email: try to route them to their agent by that address.
+    // GB decides whether it links (an email is not proof of identity); nothing is exposed to the guest.
+    if (!r.owner) {
+      const email = firstEmailIn(p.text);
+      if (email) {
+        await deps.outbox.enqueue({
+          type: 'gb_link_email',
+          idempotencyKey: `linkemail:${p.messageId}`,
+          payload: { conversationId: p.conversationId, email },
+        });
+      }
+    }
   };
 }

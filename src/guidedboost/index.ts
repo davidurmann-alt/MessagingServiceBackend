@@ -3,6 +3,12 @@ import type { GuidedBoostClient } from './client.js';
 import { FakeGuidedBoostClient } from './fake-client.js';
 import { HttpGuidedBoostClient } from './http-client.js';
 
+/** Minimal logger surface (pino and Fastify's base logger both satisfy this). */
+type WarnLogger = {
+  warn: (obj: Record<string, unknown>, msg?: string) => void;
+  error: (obj: Record<string, unknown>, msg?: string) => void;
+};
+
 /**
  * Effective GB credentials. GUIDED_BOOST_* are preferred; the deployment may instead supply
  * LEAD_API_BASE_URL and the messaging-scoped LEAD_API_KEY_MESSAGING. Never falls back to a
@@ -17,7 +23,7 @@ export function resolveGuidedBoostCredentials(
   };
 }
 
-export function createGuidedBoostClient(config: AppConfig): GuidedBoostClient {
+export function createGuidedBoostClient(config: AppConfig, logger?: WarnLogger): GuidedBoostClient {
   if (config.GUIDED_BOOST_MODE === 'http') {
     const { baseUrl, apiKey } = resolveGuidedBoostCredentials(config);
     if (!baseUrl) {
@@ -32,5 +38,13 @@ export function createGuidedBoostClient(config: AppConfig): GuidedBoostClient {
     }
     return new HttpGuidedBoostClient({ baseUrl, apiKey, agentEmail: config.GUIDED_BOOST_AGENT_EMAIL });
   }
+  // Fake client writes NOTHING to Guided Boost. Its default is `fake` per the contract, but a production
+  // deploy that forgets GUIDED_BOOST_MODE=http would silently discard every GB write — so say so loudly.
+  // In production this is almost certainly a misconfiguration; elsewhere it is the expected dev/test path.
+  const detail = { event: 'guided_boost_fake_client', mode: config.GUIDED_BOOST_MODE, nodeEnv: config.NODE_ENV };
+  const msg =
+    'Guided Boost client is the FAKE in-memory stub — nothing is written to Guided Boost. Set GUIDED_BOOST_MODE=http in production.';
+  if (config.NODE_ENV === 'production') logger?.error(detail, msg);
+  else logger?.warn(detail, msg);
   return new FakeGuidedBoostClient();
 }

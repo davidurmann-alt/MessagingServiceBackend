@@ -14,5 +14,10 @@ export function parseTelegramUpdate(body: unknown): TelegramInbound | null {
     if (isNum(m.from.id)) out.fromId = m.from.id;
     if (typeof m.from.first_name === 'string') out.fromFirstName = m.from.first_name;
   }
+  if (isObj(m.contact) && typeof m.contact.phone_number === 'string' && m.contact.phone_number !== '') {
+    out.contact = { phoneNumber: m.contact.phone_number };
+    // user_id is present only when the sender shared their OWN contact — the vouch we require for sign-up.
+    if (isNum(m.contact.user_id)) out.contact.userId = m.contact.user_id;
+  }
   return out;
 }

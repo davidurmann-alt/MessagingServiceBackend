@@ -23,6 +23,27 @@ describe('send', () => {
   });
 });
 
+describe('sendContactRequest', () => {
+  it('attaches a one-time request_contact keyboard', async () => {
+    const scope = nock('https://api.telegram.org').post('/botTOK/sendMessage', {
+      chat_id: 5, text: 'share',
+      reply_markup: { keyboard: [[{ text: '📱 Share my number', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
+    }).reply(200, { ok: true, result: { message_id: 3 } });
+    await expect(p.sendContactRequest(5, 'share')).resolves.toEqual({ messageId: 3 });
+    expect(scope.isDone()).toBe(true);
+  });
+});
+
+describe('sendRemovingKeyboard', () => {
+  it('clears the custom keyboard', async () => {
+    const scope = nock('https://api.telegram.org').post('/botTOK/sendMessage', {
+      chat_id: 5, text: 'done', reply_markup: { remove_keyboard: true },
+    }).reply(200, { ok: true, result: { message_id: 4 } });
+    await expect(p.sendRemovingKeyboard(5, 'done')).resolves.toEqual({ messageId: 4 });
+    expect(scope.isDone()).toBe(true);
+  });
+});
+
 describe('editMessage', () => {
   it('posts editMessageText', async () => {
     const scope = nock('https://api.telegram.org').post('/botTOK/editMessageText', { chat_id: 42, message_id: 9, text: 'new' })

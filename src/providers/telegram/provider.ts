@@ -39,11 +39,35 @@ export class TelegramProvider {
     return json;
   }
 
-  async send(chatId: number | string, text: string): Promise<{ messageId: number }> {
-    const json = await this.call('sendMessage', { chat_id: chatId, text });
+  private async sendMessage(
+    chatId: number | string,
+    text: string,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<{ messageId: number }> {
+    const payload: Record<string, unknown> = { chat_id: chatId, text };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    const json = await this.call('sendMessage', payload);
     const id = json.result?.message_id;
     if (typeof id !== 'number') throw new Error(`Telegram sendMessage: missing message_id in response`);
     return { messageId: id };
+  }
+
+  async send(chatId: number | string, text: string): Promise<{ messageId: number }> {
+    return this.sendMessage(chatId, text);
+  }
+
+  /** Prompt the agent to share their own phone number (agent sign-up). One-time contact keyboard. */
+  async sendContactRequest(chatId: number | string, text: string): Promise<{ messageId: number }> {
+    return this.sendMessage(chatId, text, {
+      keyboard: [[{ text: '📱 Share my number', request_contact: true }]],
+      resize_keyboard: true,
+      one_time_keyboard: true,
+    });
+  }
+
+  /** Send a message and clear any custom keyboard (used to close the sign-up flow). */
+  async sendRemovingKeyboard(chatId: number | string, text: string): Promise<{ messageId: number }> {
+    return this.sendMessage(chatId, text, { remove_keyboard: true });
   }
 
   async editMessage(chatId: number | string, messageId: number, text: string): Promise<void> {

@@ -59,7 +59,7 @@ async function main(): Promise<void> {
         webhookSecret: config.TELEGRAM_WEBHOOK_SECRET ?? '',
       })
     : undefined;
-  const gb = createGuidedBoostClient(config);
+  const gb = createGuidedBoostClient(config, logger);
   const identity = new AgentIdentityResolver({ gb, brand: config.DEFAULT_BRAND, logger });
   // Local TELEGRAM_AGENT_CHAT_ID is authoritative; discovery is best-effort and never fails boot.
   const effectiveChatId = await resolveEffectiveChatId({
@@ -133,6 +133,9 @@ async function main(): Promise<void> {
     // Read-only admin API: mounts only when ADMIN_API_KEY is set (fail-closed).
     agentsRepo,
     adminApiKey: config.ADMIN_API_KEY,
+    // Guided Boost client — enables Telegram agent sign-up (agent-link) and the `/mine` command.
+    gb,
+    ...(config.GUIDED_BOOST_AGENT_EMAIL ? { agentEmail: config.GUIDED_BOOST_AGENT_EMAIL } : {}),
     agentChatId: effectiveChatId,
     // Reply-authorized set: the primary agent ALWAYS plus any opt-in TELEGRAM_REPLY_CHAT_IDS. Unset =>
     // just the primary agent (receive-only for everyone else). Extra repliers are not attributed to David.
@@ -170,6 +173,8 @@ async function main(): Promise<void> {
     telegram: telegramReady ?? { send: notConfigured, editMessage: notConfigured },
     agentChatId: agentChatId ?? '',
     relayChatIds,
+    // Registry resolves routing.recipients (agent emails) to private chats for owner-based routing.
+    agents: agentsRepo,
   };
   // Outbound provider selection. Default 'meta' preserves existing behavior; 'twilio' routes sends
   // through the Twilio REST sender with an explicit From address (no Messaging Service SID). The

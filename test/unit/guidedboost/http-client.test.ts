@@ -25,10 +25,18 @@ describe('identify', () => {
     const scope = gb().post('/api/messaging/identify', { brand: 'B', phone: '+1', text: 'hi', profile_name: 'Asha K' })
       .matchHeader('content-type', 'application/json').reply(200, identifyOk);
     const r = await mk().identifyGuest({ brand: 'B', phone: '+1', text: 'hi', profile_name: 'Asha K' });
-    expect(r).toEqual({
-      gbConversationId: 'c1', gbPersonId: 'p1', gbLeadId: 'l1', matchedBy: 'phone',
-      guestFirstName: 'Asha', leadOwner: 'Sam', trip: 'Everest', agentActiveWithin45Min: true,
-    });
+    expect(r.gbConversationId).toBe('c1');
+    expect(r.gbPersonId).toBe('p1');
+    expect(r.gbLeadId).toBe('l1');
+    expect(r.matchedBy).toBe('phone');
+    expect(r.owner).toEqual({ name: 'Sam', email: 'sam@x.test' });
+    expect(r.guest).toEqual({ name: 'Asha K', firstName: 'Asha' });
+    expect(r.tripInfo).toEqual({ name: 'Everest' });
+    expect(r.agents).toEqual({ active: true, windowMinutes: 45 });
+    // transitional derived fields preserved for existing consumers
+    expect(r.leadOwner).toBe('Sam');
+    expect(r.trip).toBe('Everest');
+    expect(r.guestFirstName).toBe('Asha');
     scope.done();
   });
   it('omits profile_name when absent; owner falls back to email', async () => {
@@ -70,7 +78,7 @@ describe('record message', () => {
       conversationId: 'c1', leadId: LEAD, providerMessageId: 'wamid.1', status: 'received',
       media: { type: 'image', id: 'm1', mimeType: 'image/jpeg', caption: 'cap' }, sentAt: '2026-01-01T00:00:00.000Z',
     });
-    expect(r).toEqual({ gbMessageId: 'gm1' });
+    expect(r).toEqual({ gbMessageId: 'gm1', created: true });
     scope.done();
   });
   it('inbound without media sends [] and drops non-uuid lead_id', async () => {
@@ -87,7 +95,7 @@ describe('record message', () => {
       text: 'out', media: [], status: 'sent', agent_email: 'a@x.test',
     }).reply(200, { message_id: 'gm9', created: true });
     expect(await mk('a@x.test').recordOutboundMessage({ conversationId: 'c1', providerMessageId: 'wamid.9', text: 'out', status: 'sent' }))
-      .toEqual({ gbMessageId: 'gm9' });
+      .toEqual({ gbMessageId: 'gm9', created: true });
     scope.done();
   });
   it('outbound omits agent_email when unset', async () => {
@@ -168,9 +176,10 @@ describe('agents / activity', () => {
     const r = await mk().getAgentMessagingSettings();
     expect(r.telegramAgentEmail).toBe('real@x');
     expect(r.telegramChatId).toBe('9');
+    // An agent row with no agent_email is malformed and is dropped on parse.
     const empty = [{ agent_email: '', name: null, brands: [], app: 'telegram', chat_id: '', enabled: true }];
     gb().get('/api/messaging/agents').reply(200, { asOf: 'x', agents: empty });
-    expect(await mk().getAgentMessagingSettings()).toEqual({ agents: empty });
+    expect(await mk().getAgentMessagingSettings()).toEqual({ agents: [] });
   });
   it('agents: empty list does not throw', async () => {
     gb().get('/api/messaging/agents').reply(200, { asOf: 'x', agents: [] });
@@ -179,7 +188,7 @@ describe('agents / activity', () => {
   it('activity: GET without query, maps agents.active', async () => {
     const scope = gb().get('/api/messaging/activity')
       .reply(200, { asOf: 'x', agents: { active: true, last_active_at: null, window_minutes: 45 } });
-    expect(await mk().getAgentActivity()).toEqual({ activeWithin45Min: true });
+    expect(await mk().getAgentActivity()).toEqual({ active: true, activeWithin45Min: true, windowMinutes: 45 });
     scope.done();
   });
 });

@@ -22,7 +22,9 @@ describe('FakeGuidedBoostClient', () => {
     const c = new FakeGuidedBoostClient();
     const r1 = await c.recordInboundMessage(inbound('k1'));
     const r2 = await c.recordInboundMessage(inbound('k1'));
-    expect(r2).toEqual(r1);
+    expect(r2.gbMessageId).toBe(r1.gbMessageId);
+    expect(r1.created).toBe(true);
+    expect(r2.created).toBe(false); // idempotent replay is not a new insert
     expect(c.records).toHaveLength(1);
   });
 
