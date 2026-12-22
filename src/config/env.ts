@@ -75,6 +75,38 @@ export const envSchema = z.object({
   OUTBOX_BACKOFF_BASE_MS: z.coerce.number().int().positive().default(1000),
   OUTBOX_VISIBILITY_TIMEOUT_MS: z.coerce.number().int().positive().default(120000),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1000),
+  // Per-job budget; must stay below the visibility timeout (enforced below).
+  OUTBOX_JOB_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
+  // Lanes: guest delivery (inbound processing, relay cards, notices, WhatsApp sends) never waits behind
+  // Guided Boost calls. Delivery stays sequential by default to preserve message order.
+  OUTBOX_DELIVERY_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(1),
+  // Guided Boost calls run ONE AT A TIME by default. GB's identify is check-then-insert (no lock, no
+  // unique person/lead per phone), so two concurrent identifies for a brand-new guest (two quick
+  // messages) create duplicate persons and Phone Leads in the CRM. Do not raise this until identify is
+  // serialized per guest here, or made race-safe in Guided Boost. Lane isolation does not depend on it.
+  OUTBOX_GB_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(1),
+  // Retry interval for jobs paused by an operational incident (revoked GB key, GB not ready).
+  OUTBOX_INCIDENT_RETRY_MS: z.coerce.number().int().positive().default(300000),
+  // How long a brand-new guest's card waits for identify (owner/brand routing) before the admin
+  // fallback. Time-based, counted from the job's creation (floored at process start).
+  RELAY_IDENTIFY_WAIT_MS: z.coerce.number().int().positive().default(30000),
+  // How long an agent's reply may wait on Guided Boost before the agent is told it was NOT sent.
+  CLAIM_MAX_AGE_MS: z.coerce.number().int().positive().default(600000),
+  // Agent roster + admin set refresh (revocation without restart). 0 disables the timer (boot only).
+  AGENT_SYNC_INTERVAL_MS: z.coerce.number().int().min(0).default(600000),
+  // Time allowed for in-flight jobs to finish on SIGTERM (keep below the platform's grace period).
+  SHUTDOWN_GRACE_MS: z.coerce.number().int().positive().default(25000),
+  // Postgres safety caps.
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
+  DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+}).superRefine((c, ctx) => {
+  if (c.OUTBOX_JOB_TIMEOUT_MS >= c.OUTBOX_VISIBILITY_TIMEOUT_MS) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['OUTBOX_JOB_TIMEOUT_MS'],
+      message: 'must be below OUTBOX_VISIBILITY_TIMEOUT_MS, or a slow job is reclaimed and run twice concurrently',
+    });
+  }
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

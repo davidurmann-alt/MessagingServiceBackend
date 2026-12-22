@@ -65,8 +65,10 @@ export class ConversationsRepo {
       routingTo: string | null;
       routingRecipients: { agentEmail: string; name: string }[] | null;
     },
+    /** Pass a transaction to commit routing together with the work it triggers (e.g. notices). */
+    exec: Db = this.db,
   ): Promise<void> {
-    await this.db
+    await exec
       .update(conversations)
       .set({
         ownerEmail: r.ownerEmail,

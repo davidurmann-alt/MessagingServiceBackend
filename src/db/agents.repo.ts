@@ -1,4 +1,4 @@
-import { eq, inArray, notInArray, and } from 'drizzle-orm';
+import { eq, inArray, notInArray, and, sql } from 'drizzle-orm';
 import type { Logger } from 'pino';
 import type { Db } from './client.js';
 import { agents } from './schema.js';
@@ -207,6 +207,35 @@ export class AgentsRepo {
     }
     if (chat && chatIsFree && existing.telegramChatId !== chat) set.telegramChatId = chat;
     await this.db.update(agents).set(set).where(eq(agents.agentEmail, a.agentEmail));
+  }
+
+  /**
+   * Make the registry's admins EXACTLY `adminEmails` (grant listed, revoke everyone else).
+   *
+   * Revocation is opt-in per call (`revokeOthers`): the caller passes it only when the configured
+   * set is authoritative — i.e. the primary admin's email is known. If it isn't (GB unreachable at
+   * boot and no GUIDED_BOOST_AGENT_EMAIL), revoking could strip the primary admin, so only grants are
+   * applied. An empty list never revokes anything.
+   */
+  async reconcileAdmins(adminEmails: string[], opts: { revokeOthers: boolean }): Promise<{ revoked: string[] }> {
+    // Case-insensitive: config is typed by people ("Sue@HW.test") while the registry holds GB's
+    // canonical lowercase address. An exact match here would REVOKE the real admin over a capital letter.
+    const wanted = [...new Set(adminEmails.map((e) => e.trim().toLowerCase()).filter((e) => e))];
+    if (wanted.length === 0) return { revoked: [] };
+    const lowerEmail = sql`lower(${agents.agentEmail})`;
+    const list = sql.join(wanted.map((e) => sql`${e}`), sql`, `);
+    await this.db.update(agents).set({ isAdmin: true, updatedAt: new Date() }).where(sql`${lowerEmail} in (${list})`);
+    if (!opts.revokeOthers) return { revoked: [] };
+    const rows = await this.db
+      .update(agents)
+      .set({ isAdmin: false, updatedAt: new Date() })
+      .where(and(eq(agents.isAdmin, true), sql`${lowerEmail} not in (${list})`))
+      .returning({ agentEmail: agents.agentEmail });
+    const revoked = rows.map((r) => r.agentEmail);
+    if (revoked.length) {
+      this.logger?.warn({ event: 'admin_revoked', revoked }, 'admin rights revoked (no longer in the configured admin set)');
+    }
+    return { revoked };
   }
 
   /** Mark specific emails as admins (idempotent). */

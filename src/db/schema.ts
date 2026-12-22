@@ -27,6 +27,7 @@ export type OutboxType =
   | 'gb_claim'
   | 'gb_release'
   | 'gb_link_email'
+  | 'telegram_notify'
   | 'wa_send_outbound';
 
 export type OutboxState = 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'dead';

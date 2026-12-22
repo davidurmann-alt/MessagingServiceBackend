@@ -84,6 +84,20 @@ describe('read-only admin API', () => {
     const masked = body.conversations[0]!.phoneMasked;
     expect(masked).toMatch(/^\*+4011$/); // last 4 digits only
     expect(masked).not.toContain('6291'); // full number never exposed
-    expect(body.conversations[0]!.assignmentState).toBe('unassigned');
+    // Not identified by Guided Boost yet: ownership is unknown, reported as null (not a fake 'unassigned').
+    expect(body.conversations[0]!.assignmentState).toBeNull();
+  });
+
+  it('L1: reports the real owner and assignment state recorded from Guided Boost', async () => {
+    app = await buildWithAdmin();
+    const repo = new ConversationsRepo(h.db);
+    const c = await repo.upsertByPerson('Himalayan Wonders', '+15550009999', new Date());
+    await repo.setRouting(c.id, {
+      ownerEmail: 'sue@hw.test', ownerName: 'Sue', assignmentState: 'assigned', routingTo: 'owner',
+      routingRecipients: [{ agentEmail: 'sue@hw.test', name: 'Sue' }],
+    });
+    const r = await app.inject({ method: 'GET', url: '/admin/conversations', headers: { 'x-admin-key': KEY } });
+    const row = (r.json() as { conversations: Record<string, unknown>[] }).conversations.find((x) => x.id === c.id)!;
+    expect(row).toMatchObject({ assignmentState: 'assigned', assignedAgentEmail: 'sue@hw.test', assignedAgentName: 'Sue' });
   });
 });

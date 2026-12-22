@@ -200,6 +200,29 @@ describe('error policy', () => {
     expect(e.status).toBe(code);
     expect(e.retryable).toBe(false);
   });
+  // H7: failures about the service's ACCESS to GB are incidents (pause, don't dead-letter).
+  it.each([
+    [401, { error: 'Unauthorized' }, 'guided_boost_auth'],
+    [403, { error: 'This key may not messaging; allowed: none' }, 'guided_boost_scope'],
+    [403, { error: 'This key reads /api/messaging/* only' }, 'guided_boost_scope'],
+    [503, { error: 'channel_messages: apply migration 20261209090000 first' }, 'guided_boost_unavailable'],
+  ])('%i %j is an operational incident (%s)', async (code, body, incident) => {
+    gb().post('/api/messaging/identify').reply(code, body);
+    const e = await mk().identifyGuest({ brand: 'B', phone: '1', text: null }).catch((x) => x);
+    expect(e.incident).toBe(incident);
+  });
+  it('a request-level 403 (e.g. claim: "not an agent on the team") is NOT an incident — stays permanent', async () => {
+    gb().post('/api/messaging/claim').reply(403, { error: 'x@y is not an agent on the team' });
+    const e = await mk().claimGuest({ conversationId: 'c:HW', agentEmail: 'x@y' }).catch((x) => x);
+    expect(e.incident).toBeUndefined();
+    expect(e.retryable).toBe(false);
+  });
+  it('400 and 5xx are not incidents', async () => {
+    gb().post('/api/messaging/identify').reply(400, { error: 'brand and phone are required' });
+    expect((await mk().identifyGuest({ brand: 'B', phone: '1', text: null }).catch((x) => x)).incident).toBeUndefined();
+    gb().post('/api/messaging/identify').reply(500, {});
+    expect((await mk().identifyGuest({ brand: 'B', phone: '1', text: null }).catch((x) => x)).incident).toBeUndefined();
+  });
   it.each([500, 502, 503, 429, 408])('%i is retryable', async (code) => {
     gb().post('/api/messaging/identify').reply(code, {});
     const e = await mk().identifyGuest({ brand: 'B', phone: '1', text: null }).catch((x) => x);

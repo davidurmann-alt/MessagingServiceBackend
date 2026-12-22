@@ -30,6 +30,24 @@ export function scrubPii(text: string): string {
   return redactPhoneNumbers(stripUrlsAndTokens(text));
 }
 
+/**
+ * Redact the personal part of email addresses, keeping the domain: `maya.l+x@example.org` ->
+ * `[email]@example.org`. The domain stays because it is diagnostic (a staff vs a guest address) and a
+ * free-mail domain identifies nobody. Telegram-style `@handles` (no local part) are not touched.
+ */
+export function redactEmails(text: string): string {
+  return text.replace(/[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})/g, '[email]@$1');
+}
+
+/**
+ * Scrub for operator-facing displays (e.g. GET /admin/outbox): URLs and tokens, then emails, then
+ * phones. Emails go BEFORE phones: otherwise a digit run inside an address (`maya1234567@x.org`) is
+ * rewritten first, the email no longer matches, and the rest of the local part leaks.
+ */
+export function scrubPiiForDisplay(text: string): string {
+  return redactPhoneNumbers(redactEmails(stripUrlsAndTokens(text)));
+}
+
 /** Scrub for an external alert channel: scrubPii plus a hard length cap. */
 export function sanitizeAlertText(text: string): string {
   const clean = scrubPii(text);

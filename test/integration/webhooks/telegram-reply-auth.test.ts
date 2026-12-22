@@ -127,9 +127,10 @@ describe('reply authorization via TELEGRAM_REPLY_CHAT_IDS', () => {
     await seedConv('15550001');
     const r = await post(enabledApp, { message_id: 6, text: 'just chatting' }, NISHKA); // no reply_to
     expect(r.statusCode).toBe(200);
-    expect(await waJobs()).toHaveLength(0); // confirm-prompt path, never an immediate send
+    expect(await waJobs()).toHaveLength(0); // never an immediate send
     expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain('confirm');
+    expect(sent[0].text).toBe("Reply to a guest's message card to send a response.");
+    expect(sent[0].text).not.toContain('15550001'); // no guest phone exposed
   });
 
   it('a reply-to an unknown/invalid card does not trigger a send', async () => {

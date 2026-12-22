@@ -3,12 +3,19 @@ import type { FastifyInstance } from 'fastify';
 import { inRequestContext } from '../../logging/request-context.js';
 import type { AgentsRepo } from '../../db/agents.repo.js';
 import type { ConversationsRepo } from '../../db/conversations.repo.js';
+import type { OutboxRepo } from '../../outbox/repo.js';
+import type { WorkerHealth } from '../../outbox/worker.js';
+import { scrubPiiForDisplay } from '../../logging/sanitize.js';
 
 export interface AdminRoutesDeps {
   agents: AgentsRepo;
   conversations: ConversationsRepo;
   /** When set, /admin routes mount and require this key via X-Admin-Key (constant-time compare). */
   adminApiKey: string;
+  /** Enables GET /admin/outbox (queue health). */
+  outbox?: OutboxRepo;
+  /** Worker heartbeats, per lane. */
+  workerHealth?: () => WorkerHealth[];
 }
 
 /** Constant-time string comparison that does not short-circuit on length. */
@@ -78,11 +85,34 @@ export function adminRoutes(deps: AdminRoutesDeps) {
           phoneMasked: maskPhone(c.waPhone),
           lastInboundAt: c.lastInboundAt,
           gbConversationId: c.gbConversationId,
-          // No assignment/ownership yet (M2). Reported as unassigned so the shape is forward-compatible.
-          assignmentState: 'unassigned',
-          assignedAgentEmail: null,
+          // Ownership as last recorded from Guided Boost (identify / claim / release / link-email).
+          // GB is authoritative; this is the service's current routing copy. null = not identified yet.
+          assignmentState: c.assignmentState ?? null,
+          assignedAgentEmail: c.ownerEmail ?? null,
+          assignedAgentName: c.ownerName ?? null,
         })),
       });
     }));
+
+    // Queue health for operators. Counts, ages and error summaries only: never payloads (guest phones
+    // and message text live there). last_error is PII-scrubbed and truncated.
+    if (deps.outbox) {
+      const outbox = deps.outbox;
+      app.get('/admin/outbox', (req, reply) => inRequestContext(req, async () => {
+        const now = new Date();
+        const s = await outbox.summary(now);
+        return reply.code(200).send({
+          asOf: now.toISOString(),
+          visibilityTimeoutMs: outbox.visibilityTimeout,
+          workers: deps.workerHealth?.() ?? [],
+          counts: s.counts,
+          pendingDue: s.pendingDue,
+          oldestPendingAgeMs: s.oldestPendingAgeMs,
+          staleInProgress: s.staleInProgress,
+          deadByType: s.counts.filter((c) => c.state === 'dead').map((c) => ({ type: c.type, count: c.count })),
+          recentFailures: s.recentFailures.map((f) => ({ ...f, lastError: scrubPiiForDisplay(f.lastError).slice(0, 300) })),
+        });
+      }));
+    }
   };
 }

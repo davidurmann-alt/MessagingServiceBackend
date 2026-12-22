@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { makeGbClaim, type GbClaimPayload } from '../../../src/outbox/handlers/gb-claim.js';
 import type { OutboxJob } from '../../../src/outbox/repo.js';
 import { GuidedBoostHttpError } from '../../../src/guidedboost/http-client.js';
+import { DeferJobError } from '../../../src/outbox/errors.js';
 
 const payload: GbClaimPayload = { conversationId: 'conv-1', text: 'hi guest', replyChatId: '555', telegramMessageId: '42' };
 const job = (over: Partial<OutboxJob> = {}): OutboxJob => ({ payload, attempts: 0, ...over } as unknown as OutboxJob);
@@ -66,13 +67,56 @@ describe('makeGbClaim', () => {
     expect(x.send).not.toHaveBeenCalled();
   });
 
-  it('waits (throws) while identify has not resolved the GB conversation, then forwards after the window', async () => {
-    const early = deps({ conversations: { getById: vi.fn(async () => ({ gbConversationId: null })), setRouting: vi.fn() } });
-    await expect(makeGbClaim(early.d)(job({ attempts: 0 }))).rejects.toThrow(/not resolved/);
+  // M7: messaging.md §claim — "relay only on 200". Ownership is unknown until identify resolves, so the
+  // reply WAITS (a deferral, which uses no retry budget) and is never forwarded unclaimed.
+  it('M7: waits while identify is pending and NEVER forwards without a claim; tells the agent after maxAge', async () => {
+    const t0 = new Date('2026-12-22T10:00:00Z');
+    let now = t0;
+    const early = deps({
+      conversations: { getById: vi.fn(async () => ({ gbConversationId: null })), setRouting: vi.fn() },
+      maxAgeMs: 600_000,
+      now: () => now,
+    });
+    const pending = { ...job({ attempts: 7 }), createdAt: t0 } as OutboxJob; // even many attempts: still waits
+    const err = await makeGbClaim(early.d)(pending).catch((e) => e);
+    expect(err).toBeInstanceOf(DeferJobError);
     expect(early.enqueue).not.toHaveBeenCalled();
-    // after the retry window, forward best-effort (don't drop an authorized agent's reply)
-    await makeGbClaim(early.d)(job({ attempts: 3 }));
-    expect(early.enqueue).toHaveBeenCalledWith(expect.objectContaining({ type: 'wa_send_outbound' }));
+    expect(early.claimGuest).not.toHaveBeenCalled();
+    // Past the maximum age: give up honestly — no send, the agent is told it was NOT sent.
+    now = new Date(t0.getTime() + 600_001);
+    await makeGbClaim(early.d)(pending);
+    expect(early.enqueue).not.toHaveBeenCalled();
+    expect(early.send.mock.calls[0]![1]).toMatch(/NOT sent/);
+  });
+
+  it('L6: GB 404 "call identify first" is treated as identify-pending (deferred), not dead-lettered', async () => {
+    x.claimGuest.mockRejectedValue(new GuidedBoostHttpError(404, 'no lead for this conversation: call identify first', false));
+    const err = await makeGbClaim(x.d)(job()).catch((e) => e);
+    expect(err).toBeInstanceOf(DeferJobError);
+    expect(x.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('a GB outage older than maxAge stops retrying and tells the agent (no stale reply hours later)', async () => {
+    const t0 = new Date('2026-12-22T10:00:00Z');
+    const old = deps({ maxAgeMs: 60_000, now: () => new Date(t0.getTime() + 60_001) });
+    old.claimGuest.mockRejectedValue(new GuidedBoostHttpError(503, 'down', true, undefined, 'guided_boost_unavailable'));
+    await makeGbClaim(old.d)({ ...job(), createdAt: t0 } as OutboxJob);
+    expect(old.enqueue).not.toHaveBeenCalled();
+    expect(old.send.mock.calls[0]![1]).toMatch(/NOT sent/);
+  });
+
+  it('a key-scope 403 incident is NOT mistaken for "you are not set up" (it pauses instead)', async () => {
+    const scopeErr = new GuidedBoostHttpError(403, 'This key may not messaging', false, { error: 'This key may not messaging' }, 'guided_boost_scope');
+    x.claimGuest.mockRejectedValue(scopeErr);
+    await expect(makeGbClaim(x.d)(job())).rejects.toBe(scopeErr);
+    expect(x.send).not.toHaveBeenCalled();
+  });
+
+  it('M6: a forwarded reply carries its sequence point (the claim time) for per-guest ordering', async () => {
+    x.claimGuest.mockResolvedValue({ claimed: true, owner: { name: 'Sue', email: 'sue@hw.test' } });
+    const createdAt = new Date('2026-12-22T10:00:00Z');
+    await makeGbClaim(x.d)({ ...job(), createdAt } as OutboxJob);
+    expect(x.enqueue).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({ seqAt: createdAt.toISOString() }) }));
   });
 
   it('takeover (mode=take): claims with a reason, confirms to the agent, never forwards', async () => {
@@ -104,10 +148,25 @@ describe('makeGbClaim', () => {
     expect(x.claimGuest.mock.calls[0]![0].reason).toBeTruthy();
   });
 
-  it('forwards without claiming when the agent email cannot be resolved', async () => {
+  it('review fix: the primary agent whose email comes from GB discovery WAITS during a GB blip (not "get linked")', async () => {
+    const prim = deps({
+      agents: { findByChatId: vi.fn(async () => undefined) },
+      agentChatId: '555', // the reply comes from the primary chat
+      resolveAgentEmail: vi.fn(async () => undefined), // discovery fails: GB unreachable
+    });
+    const err = await makeGbClaim(prim.d)({ ...job(), createdAt: new Date() } as OutboxJob).catch((e) => e);
+    expect(err).toBeInstanceOf(DeferJobError);
+    expect(prim.send).not.toHaveBeenCalled(); // no misleading "ask an admin to link your chat"
+    expect(prim.enqueue).not.toHaveBeenCalled(); // and still never forwarded unclaimed
+  });
+
+  // M7: a chat authorized only by the bootstrap allowlist (not a registry agent, not the primary) has
+  // no agent_email, so no claim is possible — and therefore no send. It previously bypassed ownership.
+  it('M7: does NOT forward when the agent cannot be identified, and tells the agent', async () => {
     const anon = deps({ agents: { findByChatId: vi.fn(async () => undefined) }, agentChatId: '999' /* reply chat 555 != primary */ });
     await makeGbClaim(anon.d)(job());
     expect(anon.claimGuest).not.toHaveBeenCalled();
-    expect(anon.enqueue).toHaveBeenCalledWith(expect.objectContaining({ type: 'wa_send_outbound' }));
+    expect(anon.enqueue).not.toHaveBeenCalled();
+    expect(anon.send.mock.calls[0]![1]).toMatch(/NOT sent.*couldn't identify you/i);
   });
 });

@@ -90,23 +90,24 @@ describe('POST /webhooks/telegram', () => {
     expect(sent).toHaveLength(0);
   });
 
-  it('no reply_to -> no outbound, confirm prompt + pending row', async () => {
+  it('no reply_to -> instruction only: no outbound, no guest details, no pending row', async () => {
     await seedConv('15550001', '2026-01-01T00:00:00Z');
-    const c2 = await seedConv('15550002', '2026-02-01T00:00:00Z');
+    await seedConv('15550002', '2026-02-01T00:00:00Z');
     const r = await post({ message_id: 3, text: 'ambiguous msg' });
     expect(r.statusCode).toBe(200);
     expect(await jobs()).toHaveLength(0);
     expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain('15550002');
-    expect(sent[0].text).toContain('ambiguous msg');
-    const pend = (await rows('telegram_relays')).filter((x) => x.kind === 'pending_confirm');
-    expect(pend).toHaveLength(1);
-    expect(pend[0].conversation_id).toBe(c2);
-    expect(pend[0].draft_text).toBe('ambiguous msg');
-    expect(pend[0].telegram_message_id).toBe('9000');
+    expect(sent[0].text).toBe("Reply to a guest's message card to send a response.");
+    // No guest phone, brand or echo of the draft — nothing that identifies any conversation.
+    expect(sent[0].text).not.toMatch(/15550001|15550002|\+?\d{7,}/);
+    expect(sent[0].text).not.toContain('ambiguous msg');
+    expect(sent[0].text).not.toMatch(/#conv:|\(b\)/);
+    expect((await rows('telegram_relays')).filter((x) => x.kind === 'pending_confirm')).toHaveLength(0);
   });
 
-  it('reply_to the confirm prompt sends the stored draft', async () => {
+  // Legacy: a confirm prompt created before this change can still be answered; the draft still goes
+  // through the claim gate (it is not re-routed to a new or different guest).
+  it('reply_to a pre-existing confirm prompt still sends the stored draft through the claim gate', async () => {
     const c = await seedConv('15550001', '2026-01-01T00:00:00Z');
     await seedRelay(9000, c, 'pending_confirm', 'original draft');
     const r = await post({ message_id: 4, text: 'yes', reply_to_message: { message_id: 9000, chat: { id: CHAT } } });
@@ -157,12 +158,12 @@ describe('POST /webhooks/telegram', () => {
     expect(sent[0].text).toContain("Couldn't match");
   });
 
-  it('ambiguous with no conversations -> nothing-to-reply notice', async () => {
+  it('ambiguous with no conversations -> the same instruction (existence of guests not revealed)', async () => {
     const r = await post({ message_id: 6, text: 'x' });
     expect(r.statusCode).toBe(200);
     expect(await jobs()).toHaveLength(0);
     expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain('nothing to reply to');
+    expect(sent[0].text).toBe("Reply to a guest's message card to send a response.");
     expect(await rows('telegram_relays')).toHaveLength(0);
   });
 });

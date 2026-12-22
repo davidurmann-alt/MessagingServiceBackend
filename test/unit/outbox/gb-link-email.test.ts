@@ -6,13 +6,16 @@ const job = (payload: GbLinkEmailPayload, attempts = 0): OutboxJob => ({ payload
 
 function deps(convo: Record<string, unknown> | undefined, linkResult: unknown) {
   const send = vi.fn(async (_c: number | string, _t: string) => ({ messageId: 1 }));
-  const setRouting = vi.fn(async () => {});
+  const setRouting = vi.fn(async (_id: string, _r: unknown, _exec?: unknown) => {});
   const getById = vi.fn(async () => convo);
-  const linkEmail = vi.fn(async () => linkResult);
+  const linkEmail = vi.fn(async (_req: unknown) => linkResult);
   const findActiveChatIdsByEmails = vi.fn(async () => ['70007']);
+  const enqueue = vi.fn(async (_job: { type: string; payload: any }, _exec?: unknown) => ({ id: 'n', inserted: true }));
+  const TX = { tx: true };
+  const transaction = vi.fn(async (fn: (tx: unknown) => Promise<void>) => fn(TX));
   return {
-    d: { conversations: { getById, setRouting }, agents: { findActiveChatIdsByEmails }, gb: { linkEmail }, telegram: { send } } as any,
-    send, setRouting, linkEmail, findActiveChatIdsByEmails,
+    d: { db: { transaction }, outbox: { enqueue }, conversations: { getById, setRouting }, agents: { findActiveChatIdsByEmails }, gb: { linkEmail }, telegram: { send } } as any,
+    send, setRouting, linkEmail, findActiveChatIdsByEmails, enqueue, TX,
   };
 }
 
@@ -33,11 +36,23 @@ describe('makeGbLinkEmail', () => {
     const x = deps(convo, { conversationId: 'gbc-1', linked: true, owner: { name: 'Latisha', email: 'latisha@hw.test' } });
     await makeGbLinkEmail(x.d)(job({ conversationId: 'conv-1', email: 'maya@x.org' }));
     expect(x.linkEmail).toHaveBeenCalledWith({ conversationId: 'gbc-1', email: 'maya@x.org' });
-    expect(x.setRouting).toHaveBeenCalledWith('conv-1', expect.objectContaining({ ownerEmail: 'latisha@hw.test', assignmentState: 'assigned' }));
+    // routing and the agent's notice commit together (a failed send can no longer lose the notice)
+    expect(x.setRouting).toHaveBeenCalledWith('conv-1', expect.objectContaining({ ownerEmail: 'latisha@hw.test', assignmentState: 'assigned' }), x.TX);
     expect(x.findActiveChatIdsByEmails).toHaveBeenCalledWith(['latisha@hw.test']);
-    expect(x.send).toHaveBeenCalledOnce();
+    const notice = x.enqueue.mock.calls.find((c) => c[0].type === 'telegram_notify')!;
+    expect(notice[1]).toBe(x.TX);
+    expect(notice[0].payload.chatId).toBe('70007');
     // the notice carries no lead/trip detail — only the phone + conv ref
-    expect(x.send.mock.calls[0]![1]).not.toMatch(/trip|lead|booking|stage/i);
+    expect(notice[0].payload.text).not.toMatch(/trip|lead|booking|stage/i);
+    expect(x.send).not.toHaveBeenCalled(); // never sent inline, never to the guest
+  });
+
+  it('L6: a GB 400 (address rejected) is dropped quietly — not retried, not dead-lettered', async () => {
+    const x = deps(convo, undefined);
+    x.linkEmail.mockRejectedValue(Object.assign(new Error('400'), { status: 400, retryable: false }));
+    await expect(makeGbLinkEmail(x.d)(job({ conversationId: 'conv-1', email: 'bad@x' }))).resolves.toBeUndefined();
+    expect(x.setRouting).not.toHaveBeenCalled();
+    expect(x.enqueue).not.toHaveBeenCalled();
   });
 
   it('linked:false -> exposes nothing, changes nothing', async () => {
@@ -45,6 +60,7 @@ describe('makeGbLinkEmail', () => {
     await makeGbLinkEmail(x.d)(job({ conversationId: 'conv-1', email: 'maya@x.org' }));
     expect(x.setRouting).not.toHaveBeenCalled();
     expect(x.send).not.toHaveBeenCalled();
+    expect(x.enqueue).not.toHaveBeenCalled();
   });
 
   it('linked:true but no owner -> changes nothing (no identity proof from an email alone)', async () => {

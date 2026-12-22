@@ -25,6 +25,33 @@ function makeDeps(over: Record<string, unknown> = {}) {
 const reply = (text: string, over: Partial<TelegramInbound> = {}): TelegramInbound =>
   ({ chatId: 555, messageId: 10, text, ...over });
 
+describe('handleTelegramReply — message without a reply target (H1)', () => {
+  it('sends only the instruction and never looks up, proposes or stores any guest', async () => {
+    const mostRecent = vi.fn(async () => ({ id: 'other-agents-guest', waPhone: '+15559990000', brand: 'HW' }));
+    const insertPendingConfirm = vi.fn();
+    const x = makeDeps({
+      conversationsRepo: { mostRecentByLastInbound: mostRecent },
+      relaysRepo: { findByTelegramMessage: vi.fn(), insertPendingConfirm },
+    });
+    await handleTelegramReply(x.d, reply('can you check this?')); // no replyToMessageId
+    expect(x.send).toHaveBeenCalledTimes(1);
+    expect(x.send.mock.calls[0]![1]).toBe("Reply to a guest's message card to send a response.");
+    expect(x.send.mock.calls[0]![1]).not.toMatch(/15559990000|HW|can you check this/);
+    expect(mostRecent).not.toHaveBeenCalled(); // the cross-agent lookup is gone
+    expect(insertPendingConfirm).not.toHaveBeenCalled();
+    expect(x.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('commands are still routed as commands, not as the instruction', async () => {
+    for (const cmd of ['/mine', '/unassigned', '/awaiting']) {
+      const x = makeDeps({ agents: { findByChatId: vi.fn(async () => ({ active: true, isAdmin: true, agentEmail: 'boss@hw.test' })) } });
+      await handleTelegramReply(x.d, reply(cmd));
+      expect(x.listConversations).toHaveBeenCalledTimes(1);
+      expect(x.send.mock.calls[0]![1]).not.toBe("Reply to a guest's message card to send a response.");
+    }
+  });
+});
+
 describe('handleTelegramReply commands', () => {
   let x: ReturnType<typeof makeDeps>;
   beforeEach(() => { x = makeDeps(); });

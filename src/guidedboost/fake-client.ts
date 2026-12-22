@@ -1,4 +1,5 @@
 import { personKey } from '../domain/person.js';
+import { GuidedBoostHttpError } from './client.js';
 import type {
   AgentActivity,
   AgentLinkRequest,
@@ -160,6 +161,13 @@ export class FakeGuidedBoostClient implements GuidedBoostClient {
 
   async releaseGuest(req: ReleaseRequest): Promise<ReleaseResult> {
     this.releases.push(req);
+    // Mirrors GB: "Only the agent who has the guest can make it" — anyone else gets 409.
+    const holder = this.owners.get(req.conversationId);
+    if (holder && holder.email !== req.agentEmail) {
+      throw new GuidedBoostHttpError(409, 'Guided Boost POST /api/messaging/release failed: 409', false, {
+        error: 'only the agent who has the guest can release them',
+      });
+    }
     const hinted = Boolean(req.guestEmail || req.toAgentEmail || req.unknown);
     // No placing hint on the first call: GB asks the agent whose guest this is.
     if (!hinted) {

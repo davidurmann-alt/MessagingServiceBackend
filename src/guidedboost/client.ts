@@ -506,6 +506,12 @@ export class GuidedBoostHttpError extends Error {
     readonly retryable: boolean,
     /** Parsed `{ error, fields, ... }` body when present, for callers that branch on 404/409 etc. */
     readonly body?: Record<string, unknown>,
+    /**
+     * Set when the failure is about the SERVICE's access to GB (rejected key, key not scoped for the
+     * call, GB not configured or not migrated), not about this one request. Every job would fail the
+     * same way, so the outbox pauses instead of dead-lettering (see outbox/errors.ts).
+     */
+    readonly incident?: 'guided_boost_auth' | 'guided_boost_scope' | 'guided_boost_unavailable',
   ) {
     super(message);
     this.name = 'GuidedBoostHttpError';

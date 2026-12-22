@@ -28,13 +28,19 @@ export async function bootE2E() {
   const waSends: { to: string; text: string }[] = [];
   const registry = new HandlerRegistry();
   const agentChatId = String(AGENT_CHAT);
-  registerInboundPipeline(registry, { db: h.db, outbox, gb, telegram, agentChatId });
+  // The relay's identify-wait window runs on this clock (real time unless a test advances it).
+  let offsetMs = 0;
+  const clock = { now: () => new Date(Date.now() + offsetMs), advance: (ms: number) => { offsetMs += ms; } };
+  registerInboundPipeline(registry, { db: h.db, outbox, gb, telegram, agentChatId, now: clock.now, startedAt: new Date() });
   registerOutboundPipeline(registry, {
     db: h.db,
     outbox,
     gb,
     telegram,
     agentChatId,
+    // As in a real deployment (GUIDED_BOOST_AGENT_EMAIL): the primary agent must be identifiable, or
+    // their reply can't be claimed and — per the contract (relay only on a won claim) — isn't sent.
+    agentEmail: 'david@hw.test',
     whatsapp: {
       send: async (m) => {
         waSends.push(m);
@@ -104,7 +110,8 @@ export async function bootE2E() {
     telegram.sends = [];
     telegram.edits = [];
     waSends.length = 0;
+    offsetMs = 0;
   };
-  return { h, app, gb, telegram, waSends, drain, q, postMeta, postTelegram, close, reset };
+  return { h, app, gb, telegram, waSends, drain, q, postMeta, postTelegram, close, reset, clock };
 }
 export type E2E = Awaited<ReturnType<typeof bootE2E>>;

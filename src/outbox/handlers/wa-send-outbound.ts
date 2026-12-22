@@ -9,6 +9,8 @@ import type { OutboxHandler } from '../registry.js';
 import type { OutboxRepo } from '../repo.js';
 import { scrubPii } from '../../logging/sanitize.js';
 import type { TelegramSender } from './relay-to-telegram.js';
+import { enqueueNotices } from './telegram-notify.js';
+import { DeferJobError } from '../errors.js';
 
 export interface WaSender {
   send(msg: OutboundMessage): Promise<SendResult>;
@@ -27,6 +29,7 @@ export interface WaSendOutboundDeps {
 }
 
 const TERMINAL = new Set(['sent', 'delivered', 'read', 'failed']);
+const ORDERING_WAIT_MS = 2_000;
 export const WINDOW_EXPIRED = 'window_expired_no_template';
 
 export function makeWaSendOutbound(deps: WaSendOutboundDeps): OutboxHandler {
@@ -39,6 +42,8 @@ export function makeWaSendOutbound(deps: WaSendOutboundDeps): OutboxHandler {
       guestFirstName?: string;
       /** Telegram chat that authored this reply; used downstream to attribute the GB sender correctly. */
       replyChatId?: string;
+      /** When the originating claim was created: the reply's place in the per-guest order. */
+      seqAt?: string;
     };
     const outboundKey = p.outboundKey ?? job.idempotencyKey;
     if (!outboundKey) throw new Error('wa_send_outbound: no outbound key (payload.outboundKey or job idempotencyKey)');
@@ -50,6 +55,15 @@ export function makeWaSendOutbound(deps: WaSendOutboundDeps): OutboxHandler {
       status: 'pending',
     });
     if (TERMINAL.has(row.status)) return; // already handled; never re-send
+
+    // Per-guest ordering: if an earlier reply to this guest (its claim or its send) is still in
+    // flight, wait for it. Retries back off independently (and claims may run concurrently when
+    // OUTBOX_GB_CONCURRENCY > 1), so without this two quick replies can reach the guest in the wrong
+    // order. Waiting does not use up retry budget.
+    const seq = p.seqAt ? new Date(p.seqAt) : job.createdAt ? new Date(job.createdAt) : undefined;
+    if (seq && !Number.isNaN(seq.getTime()) && (await deps.outbox.hasEarlierUnfinishedOutbound?.(p.conversationId, seq, job.id))) {
+      throw new DeferJobError(ORDERING_WAIT_MS, 'wa_send_outbound: waiting for an earlier reply to this guest');
+    }
 
     const convo = await deps.conversations.getById(p.conversationId);
     if (!convo) throw new Error(`wa_send_outbound: conversation ${p.conversationId} not found`);
@@ -116,11 +130,18 @@ export function makeWaSendOutbound(deps: WaSendOutboundDeps): OutboxHandler {
         const failureReason = metaDetail
           ? `send_failed_${status}: ${metaDetail}`.slice(0, 280)
           : `send_failed_${status}`;
+        // The replying agent must learn the guest did NOT get their reply. The notice is committed with
+        // the failed state, so it is neither lost on a crash nor duplicated by a retry.
+        const why = metaDetail ? metaDetail.slice(0, 200) : `error ${status}`;
         await deps.db.transaction(async (tx) => {
           const exec = tx as unknown as Db;
           await deps.messages.updateOutbound(row.id, { status: 'failed', failureReason }, exec);
           await deps.outbox.enqueue(
             { type: 'gb_record_outbound', payload: { ...gbBase, status: 'failed', failureReason }, idempotencyKey: gbKey },
+            exec,
+          );
+          await notifyReplier(
+            `⛔ Reply not sent to ${guestLabel(p, convo)} — WhatsApp rejected it (${why}). The guest did not receive it.`,
             exec,
           );
         });
@@ -140,18 +161,36 @@ export function makeWaSendOutbound(deps: WaSendOutboundDeps): OutboxHandler {
       return;
     }
 
-    // Expired, no template in Phase 1: block (no Meta call), record, notify. Terminal state is written
-    // last so a failed notice retries instead of being swallowed.
-    await deps.outbox.enqueue({
-      type: 'gb_record_outbound',
-      payload: { ...gbBase, status: 'failed', failureReason: WINDOW_EXPIRED },
-      idempotencyKey: gbKey,
+    // Expired, no template in Phase 1: block (no provider call), record, and tell the agent who wrote the
+    // reply. State, GB record and notice commit atomically: the notice can't be lost or duplicated.
+    await deps.db.transaction(async (tx) => {
+      const exec = tx as unknown as Db;
+      await deps.messages.updateOutbound(row.id, { status: 'failed', failureReason: WINDOW_EXPIRED }, exec);
+      await deps.outbox.enqueue(
+        { type: 'gb_record_outbound', payload: { ...gbBase, status: 'failed', failureReason: WINDOW_EXPIRED }, idempotencyKey: gbKey },
+        exec,
+      );
+      await notifyReplier(
+        `⛔ Reply not sent — the 24-hour WhatsApp window for ${guestLabel(p, convo)} has expired and no approved template is available.`,
+        exec,
+      );
     });
-    const guest = p.guestFirstName || convo.waPhone;
-    await deps.telegram.send(
-      deps.agentChatId,
-      `⛔ Reply not sent — the 24-hour WhatsApp window for ${guest} has expired and no approved template is available.`,
-    );
-    await deps.messages.updateOutbound(row.id, { status: 'failed', failureReason: WINDOW_EXPIRED });
+
+    /**
+     * Notify the agent who AUTHORED this reply (replyChatId). Fall back to the configured primary agent
+     * only when the job carries no reply chat (legacy jobs). Never notifies an unrelated agent.
+     */
+    async function notifyReplier(text: string, exec: Db): Promise<void> {
+      const chatId = p.replyChatId || deps.agentChatId;
+      if (!chatId) {
+        deps.logger?.warn({ event: 'wa_send_failure_unnotified', conversationId: p.conversationId }, 'no chat to notify about an undelivered reply');
+        return;
+      }
+      await enqueueNotices(deps.outbox, [{ chatId, text }], { purpose: 'reply_not_sent', keyPrefix: `wasend:${outboundKey}` }, exec);
+    }
   };
+}
+
+function guestLabel(p: { guestFirstName?: string }, convo: { waPhone: string }): string {
+  return p.guestFirstName || convo.waPhone;
 }

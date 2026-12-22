@@ -1,4 +1,30 @@
 import { describe, it, expect } from 'vitest';
+import { redactEmails, scrubPiiForDisplay } from '../../../src/logging/sanitize.js';
+
+describe('R4: email redaction for operator displays', () => {
+  it('redacts the personal part of an address, keeping the (diagnostic) domain', () => {
+    expect(redactEmails('owner is maya.lind+trek@example.org now')).toBe('owner is [email]@example.org now');
+  });
+  it('redacts every address in a string', () => {
+    expect(redactEmails('a@x.org and b.c@sub.y.co.uk')).toBe('[email]@x.org and [email]@sub.y.co.uk');
+  });
+  it('leaves Telegram @handles and non-address text alone', () => {
+    expect(redactEmails('blocked by @maya_bot; see /api/messaging/claim')).toBe('blocked by @maya_bot; see /api/messaging/claim');
+  });
+  it('display scrub handles phones and emails together in one string', () => {
+    const out = scrubPiiForDisplay('GB 400 for maya@example.org (+91 62917 64011): code 131026');
+    expect(out).toBe('GB 400 for [email]@example.org ([redacted]): code 131026'); // short codes kept
+  });
+  it('emails are scrubbed BEFORE phones: digits inside an address cannot leak the rest of it', () => {
+    const out = scrubPiiForDisplay('link failed for maya1234567@example.org');
+    expect(out).toBe('link failed for [email]@example.org');
+    expect(out).not.toContain('maya');
+  });
+  it('keeps the diagnostic structure (status codes, job types, provider codes)', () => {
+    const out = scrubPiiForDisplay('Telegram sendMessage failed: 403 Forbidden: bot was blocked by the user');
+    expect(out).toBe('Telegram sendMessage failed: 403 Forbidden: bot was blocked by the user');
+  });
+});
 import { scrubPii, redactPhoneNumbers, sanitizeAlertText } from '../../../src/logging/sanitize.js';
 
 describe('redactPhoneNumbers', () => {

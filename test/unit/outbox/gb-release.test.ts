@@ -9,14 +9,19 @@ const job = (payload: Partial<GbReleasePayload> = {}, attempts = 0): OutboxJob =
 
 function deps(over: Record<string, unknown> = {}) {
   const send = vi.fn(async (_c: number | string, _t: string) => ({ messageId: 900 }));
-  const setRouting = vi.fn(async () => {});
+  const setRouting = vi.fn(async (_id: string, _r: unknown, _exec?: unknown) => {});
   const insertPendingRelease = vi.fn(async () => {});
   const getById = vi.fn(async () => ({ gbConversationId: 'gbc-1', latestGbLeadId: 'l1', ownerEmail: 'sue@hw.test', waPhone: '+15550001' }));
   const releaseGuest = vi.fn();
   const findActiveChatIdsByEmails = vi.fn(async () => ['70007']);
   const findByChatId = vi.fn(async () => ({ active: true, agentEmail: 'sue@hw.test' }));
+  const enqueue = vi.fn(async (_job: { type: string; payload: any; idempotencyKey?: string }, _exec?: unknown) => ({ id: 'n', inserted: true }));
+  const TX = { tx: true };
+  const transaction = vi.fn(async (fn: (tx: unknown) => Promise<void>) => fn(TX));
   return {
     d: {
+      db: { transaction },
+      outbox: { enqueue },
       conversations: { getById, setRouting },
       relays: { insertPendingRelease },
       agents: { findActiveChatIdsByEmails, findByChatId },
@@ -25,9 +30,11 @@ function deps(over: Record<string, unknown> = {}) {
       agentChatId: '555',
       ...over,
     } as any,
-    send, setRouting, insertPendingRelease, getById, releaseGuest, findActiveChatIdsByEmails,
+    send, setRouting, insertPendingRelease, getById, releaseGuest, findActiveChatIdsByEmails, enqueue, transaction, TX,
   };
 }
+const notices = (x: ReturnType<typeof deps>) =>
+  x.enqueue.mock.calls.filter((c) => c[0].type === 'telegram_notify').map((c) => ({ ...c[0].payload, key: c[0].idempotencyKey, exec: c[1] }));
 
 describe('makeGbRelease', () => {
   let x: ReturnType<typeof deps>;
@@ -47,29 +54,62 @@ describe('makeGbRelease', () => {
     expect(x.setRouting).not.toHaveBeenCalled();
   });
 
-  it('answer guest_email -> released to owner, routed to the owner chat, local ownership updated', async () => {
+  it('M3: released to owner -> routing + confirmation + handover commit in ONE transaction; nothing sent inline', async () => {
     x.releaseGuest.mockResolvedValue({ released: true, to: 'owner', owner: { name: 'Rafael', email: 'rafael@hw.test' }, note: 'x', routing: { to: 'owner', recipients: [{ agentEmail: 'rafael@hw.test', name: 'Rafael' }] } });
-    await makeGbRelease(x.d)(job({ guestEmail: 'maya@x.org' }));
+    await makeGbRelease(x.d)({ ...job({ guestEmail: 'maya@x.org' }), id: 'job-1' } as OutboxJob);
     expect(x.releaseGuest).toHaveBeenCalledWith(expect.objectContaining({ guestEmail: 'maya@x.org' }));
-    expect(x.setRouting).toHaveBeenCalledWith('conv-1', expect.objectContaining({ ownerEmail: 'rafael@hw.test', assignmentState: 'assigned' }));
+    expect(x.transaction).toHaveBeenCalledTimes(1);
+    // ownership written inside the transaction
+    expect(x.setRouting).toHaveBeenCalledWith('conv-1', expect.objectContaining({ ownerEmail: 'rafael@hw.test', assignmentState: 'assigned' }), x.TX);
     expect(x.findActiveChatIdsByEmails).toHaveBeenCalledWith(['rafael@hw.test']);
-    // one message to the releasing agent + one handover to the new owner's chat
-    expect(x.send).toHaveBeenCalledTimes(2);
-    expect(x.send.mock.calls.some((c) => String(c[1]).includes("Rafael's guest") || /handed to you/i.test(String(c[1])))).toBe(true);
+    // one durable notice per recipient, all in the same transaction; NOTHING sent directly
+    const n = notices(x);
+    expect(n).toHaveLength(2);
+    expect(n.every((m) => m.exec === x.TX)).toBe(true);
+    expect(n.find((m) => m.chatId === '555')!.text).toMatch(/Released\. Sent to the guest's own agent/);
+    expect(n.find((m) => m.chatId === '70007')!.text).toMatch(/handed to you — Rafael's guest/);
+    expect(new Set(n.map((m) => m.key)).size).toBe(2); // distinct idempotency keys per recipient
+    expect(x.send).not.toHaveBeenCalled();
   });
 
-  it('answer unknown -> released to pool, ownership cleared', async () => {
+  it('answer unknown -> released to pool, ownership cleared, releasing agent notified durably', async () => {
     x.releaseGuest.mockResolvedValue({ released: true, to: 'pool', owner: null, routing: { to: 'brand_agents', recipients: [] } });
     await makeGbRelease(x.d)(job({ unknown: true }));
-    expect(x.setRouting).toHaveBeenCalledWith('conv-1', expect.objectContaining({ ownerEmail: null, assignmentState: 'unassigned' }));
-    expect(x.send.mock.calls[0]![1]).toMatch(/Back to the team/i);
+    expect(x.setRouting).toHaveBeenCalledWith('conv-1', expect.objectContaining({ ownerEmail: null, assignmentState: 'unassigned' }), x.TX);
+    expect(notices(x).map((m) => m.text)).toEqual([expect.stringMatching(/Back to the team/i)]);
   });
 
-  it('only the current owner can release (local guard, no GB call)', async () => {
+  it('L7: a stale local owner does not block — Guided Boost decides who may release', async () => {
+    // Local cache says someone else owns the guest; GB is still asked (it may be stale) ...
     const other = deps({ conversations: { getById: vi.fn(async () => ({ gbConversationId: 'gbc-1', ownerEmail: 'someone-else@hw.test', waPhone: '+1' })), setRouting: vi.fn() } });
+    other.releaseGuest.mockResolvedValue({ released: false, ask: { question: 'Whose guest?', answers: ['unknown'], agents: [] } });
     await makeGbRelease(other.d)(job());
-    expect(other.releaseGuest).not.toHaveBeenCalled();
-    expect(other.send.mock.calls[0]![1]).toMatch(/only the agent who currently has this guest/i);
+    expect(other.releaseGuest).toHaveBeenCalledTimes(1);
+    // ... and when GB says no, that is what the agent hears.
+    const refused = deps({ conversations: { getById: vi.fn(async () => ({ gbConversationId: 'gbc-1', ownerEmail: 'someone-else@hw.test', waPhone: '+1' })), setRouting: vi.fn() } });
+    refused.releaseGuest.mockRejectedValue(new GuidedBoostHttpError(409, 'conflict', false));
+    await makeGbRelease(refused.d)(job());
+    expect(refused.send.mock.calls[0]![1]).toMatch(/not the owner/i);
+  });
+
+  it('R5 finding: GB\'s undocumented release 403 ("is not an agent") tells the agent instead of dead-lettering silently', async () => {
+    x.releaseGuest.mockRejectedValue(new GuidedBoostHttpError(403, 'x', false, { error: 'sue@hw.test is not an agent' }));
+    await makeGbRelease(x.d)(job());
+    expect(x.send.mock.calls[0]![1]).toMatch(/not set up as an agent/);
+    expect(x.setRouting).not.toHaveBeenCalled();
+  });
+
+  it('a key-scope 403 on release is an incident: it pauses (rethrown), the agent is not misinformed', async () => {
+    const scope = new GuidedBoostHttpError(403, 'x', false, { error: 'This key may not messaging' }, 'guided_boost_scope');
+    x.releaseGuest.mockRejectedValue(scope);
+    await expect(makeGbRelease(x.d)(job())).rejects.toBe(scope);
+    expect(x.send).not.toHaveBeenCalled();
+  });
+
+  it('409 on a retry -> tells the agent the release may already have gone through (not a false failure)', async () => {
+    x.releaseGuest.mockRejectedValue(new GuidedBoostHttpError(409, 'conflict', false));
+    await makeGbRelease(x.d)(job({}, 2));
+    expect(x.send.mock.calls[0]![1]).toMatch(/may already have gone through/);
   });
 
   it('400 -> reports the reason, does not retry', async () => {

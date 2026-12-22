@@ -28,7 +28,15 @@ describe('Guided Boost outage (anti-goal: never block or lose guest messages)', 
     };
 
     expect((await s.postMeta(metaInboundText('wamid.R1', 'Need help urgently'))).statusCode).toBe(200);
-    await s.drain();
+    // Outage phase kept short in total (each round is a failed identify attempt; identify must still
+    // have retries left when GB recovers, as in a real outage shorter than its retry budget).
+    await s.drain(3);
+    // A brand-new guest's card first waits (time-based) for identify to name the right owner ...
+    expect(s.telegram.sends).toHaveLength(0);
+    // ... and once the identify window has elapsed with GB still down, it is relayed (admin fallback):
+    // GB being down delays the card by at most the window; it never blocks or loses it.
+    s.clock.advance(31_000);
+    await s.drain(2); // (few rounds: identify keeps failing meanwhile and must not exhaust its retries)
 
     expect(await s.q('select * from inbound_events')).toHaveLength(1);
     expect(s.telegram.sends).toHaveLength(1);

@@ -173,8 +173,9 @@ export async function handleTelegramReply(deps: TelegramReplyDeps, msg: Telegram
     // `/release <note>` on a card — give a guest back who turned out not to be yours. Note required.
     if (RELEASE_COMMAND.test(text)) {
       const note = text.replace(RELEASE_COMMAND, '').trim();
-      if (!note) {
-        await deps.provider.send(msg.chatId, 'Add a note: /release <why this guest isn\'t yours>');
+      // Guided Boost requires a note of at least 3 characters (ReleaseInput.note min(3)).
+      if (note.length < 3) {
+        await deps.provider.send(msg.chatId, 'Add a note (at least 3 characters): /release <why this guest isn\'t yours>');
         return;
       }
       await logFromAgent(row.conversationId);
@@ -186,20 +187,12 @@ export async function handleTelegramReply(deps: TelegramReplyDeps, msg: Telegram
     return;
   }
 
-  // Ambiguous: never auto-send. Propose the most recent guest and ask for confirmation.
-  const proposed = await deps.conversationsRepo.mostRecentByLastInbound();
-  if (!proposed) {
-    await deps.provider.send(msg.chatId, 'No conversations yet — nothing to reply to.');
-    return;
-  }
-  const prompt =
-    `❓ No reply target. Send "${text}" to guest ${proposed.waPhone} (${proposed.brand})? ` +
-    `Reply to THIS message to confirm, or reply to a specific message.`;
-  const { messageId } = await deps.provider.send(msg.chatId, prompt);
-  await deps.relaysRepo.insertPendingConfirm({
-    telegramChatId: chat,
-    telegramMessageId: String(messageId),
-    conversationId: proposed.id,
-    draftText: text,
-  });
+  // Ambiguous (not a reply to a card): never auto-send, and never suggest a guest. A suggestion would
+  // have to pick a conversation, and an unscoped pick can expose another agent's guest (phone, brand).
+  // The reply-to-card path above already carries the target; tell the agent to use it. This message
+  // deliberately contains no guest, brand or conversation detail.
+  await deps.provider.send(msg.chatId, NO_REPLY_TARGET);
 }
+
+/** Sent when an agent writes without replying to a card. Contains no guest data by design. */
+export const NO_REPLY_TARGET = "Reply to a guest's message card to send a response.";

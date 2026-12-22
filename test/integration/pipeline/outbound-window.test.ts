@@ -58,6 +58,50 @@ const send = (conversationId: string, key = 'wasend:tg:1:1') =>
     idempotencyKey: key,
   });
 
+describe('H3: undelivered-reply notices reach the agent who wrote the reply', () => {
+  const REPLIER = '777000'; // a second agent, NOT the configured primary chat (CHAT)
+  const sendFrom = (conversationId: string, key: string) =>
+    s.outbox.enqueue({ type: 'wa_send_outbound', payload: { conversationId, text: 'Hi guest', replyChatId: REPLIER }, idempotencyKey: key });
+
+  it('expired window: the notice goes to the REPLYING agent, never the primary', async () => {
+    const id = await convo(25 * H);
+    await sendFrom(id, 'wasend:tg:777000:1');
+    await s.drain(4);
+    const notices = s.telegram.sends.filter((m) => /Reply not sent/.test(m.text));
+    expect(notices.map((m) => String(m.chatId))).toEqual([REPLIER]);
+    expect(s.telegram.sends.some((m) => String(m.chatId) === CHAT)).toBe(false);
+    expect(waSends).toHaveLength(0);
+  });
+
+  it('permanent 4xx send failure: the replying agent is told the guest did NOT receive it (previously: nobody)', async () => {
+    const id = await convo(1 * H);
+    waFail = () => Object.assign(new Error('WhatsApp send failed: 400'), {
+      status: 400, waError: { code: 131026, message: 'Message undeliverable' },
+    });
+    await sendFrom(id, 'wasend:tg:777000:2');
+    await s.drain(4);
+    const notice = s.telegram.sends.find((m) => String(m.chatId) === REPLIER);
+    expect(notice?.text).toMatch(/Reply not sent .*WhatsApp rejected it \(#131026 Message undeliverable\)/);
+    const [row] = await s.q("select status from messages where direction = 'outbound'");
+    expect(row!.status).toBe('failed');
+  });
+
+  it('a notice that fails transiently is retried on its own — the failed reply is never re-sent', async () => {
+    const id = await convo(25 * H);
+    let flaky = true;
+    const real = s.telegram.send.bind(s.telegram);
+    s.telegram.send = async (chatId, text) => {
+      if (flaky) { flaky = false; throw Object.assign(new Error('502'), { retryable: true }); }
+      return real(chatId, text);
+    };
+    await sendFrom(id, 'wasend:tg:777000:3');
+    await s.drain(6);
+    s.telegram.send = real;
+    expect(s.telegram.sends.filter((m) => /Reply not sent/.test(m.text))).toHaveLength(1);
+    expect(await s.q("select * from outbox where type = 'gb_record_outbound'")).toHaveLength(1);
+  });
+});
+
 describe('wa_send_outbound', () => {
   it('valid window: sends once, marks sent, enqueues gb record; re-run is idempotent', async () => {
     const id = await convo(1 * H);

@@ -34,6 +34,13 @@ export async function setup(opts: { relayChatIds?: string[] } = {}) {
   const gb = new FakeGuidedBoostClient();
   const telegram = new FakeTelegram();
   const registry = new HandlerRegistry();
+  // The relay's identify-wait window runs on THIS clock (real time unless a test advances it), while
+  // `drain` advances the worker's clock by hours only to get past retry backoff.
+  let offsetMs = 0;
+  const clock = {
+    now: () => new Date(Date.now() + offsetMs),
+    advance: (ms: number) => { offsetMs += ms; },
+  };
   registerInboundPipeline(registry, {
     db: h.db,
     outbox,
@@ -41,6 +48,8 @@ export async function setup(opts: { relayChatIds?: string[] } = {}) {
     telegram,
     agentChatId: CHAT,
     relayChatIds: opts.relayChatIds,
+    now: clock.now,
+    startedAt: new Date(),
   });
   const worker = new OutboxWorker({
     repo: outbox,
@@ -56,6 +65,7 @@ export async function setup(opts: { relayChatIds?: string[] } = {}) {
     telegram.sends = [];
     telegram.edits = [];
     telegram.failEdit = false;
+    offsetMs = 0;
   };
   /** Run the worker repeatedly, advancing the clock so backoff never blocks. */
   let tick = 0;
@@ -64,7 +74,7 @@ export async function setup(opts: { relayChatIds?: string[] } = {}) {
   };
   const q = async (text: string) =>
     ((await h.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
-  return { h, outbox, gb, telegram, registry, worker, reset, drain, q };
+  return { h, outbox, gb, telegram, registry, worker, reset, drain, q, clock };
 }
 
 export const inbound = (over: Partial<InboundMessage> = {}): InboundMessage => ({

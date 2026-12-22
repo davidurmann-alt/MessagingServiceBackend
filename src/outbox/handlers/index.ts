@@ -20,6 +20,7 @@ import { makeGbUpdateStatus } from './gb-update-status.js';
 import { makeGbRelayLog } from './gb-relay-log.js';
 import { makeGbLinkEmail } from './gb-link-email.js';
 import { makeTelegramEnrich } from './telegram-enrich.js';
+import { makeTelegramNotify } from './telegram-notify.js';
 
 export function registerInboundPipeline(
   registry: HandlerRegistry,
@@ -34,8 +35,12 @@ export function registerInboundPipeline(
     relayChatIds?: string[];
     /** Registry: resolves routing.recipients (agent emails) to their private Telegram chats. */
     agents?: AgentsRepo;
-    /** Relay attempts to wait for identify before using the admin fallback. */
-    fallbackAfterAttempts?: number;
+    /** How long a new guest's card waits for identify before the admin fallback (RELAY_IDENTIFY_WAIT_MS). */
+    identifyWaitMs?: number;
+    /** Clock for the relay wait window (tests). */
+    now?: () => Date;
+    /** When this process started relaying (defaults to registration time). */
+    startedAt?: Date;
     logger?: Logger;
   },
 ): void {
@@ -56,7 +61,11 @@ export function registerInboundPipeline(
       agents,
       adminFallbackChatIds,
       outbox: d.outbox,
-      ...(d.fallbackAfterAttempts !== undefined ? { fallbackAfterAttempts: d.fallbackAfterAttempts } : {}),
+      ...(d.logger ? { logger: d.logger } : {}),
+      identifyPending: (messageId: string) => d.outbox.isIdentifyPending(messageId),
+      ...(d.identifyWaitMs !== undefined ? { identifyWaitMs: d.identifyWaitMs } : {}),
+      ...(d.now ? { now: d.now } : {}),
+      ...(d.startedAt ? { startedAt: d.startedAt } : {}),
     }),
   );
   registry.register('gb_identify', makeGbIdentify({ conversations, gb: d.gb, outbox: d.outbox }));
@@ -65,7 +74,12 @@ export function registerInboundPipeline(
   // Non-blocking relay transcript logger (records bot↔agent lines in GB; idempotent on Telegram message id).
   registry.register('gb_relay_log', makeGbRelayLog({ gb: d.gb }));
   // Link an unrecognised guest to their agent by an address they gave (guest-supplied email).
-  registry.register('gb_link_email', makeGbLinkEmail({ conversations, agents, gb: d.gb, telegram: d.telegram }));
+  registry.register(
+    'gb_link_email',
+    makeGbLinkEmail({ db: d.db, outbox: d.outbox, conversations, agents, gb: d.gb, ...(d.logger ? { logger: d.logger } : {}) }),
+  );
+  // Durable, per-recipient Telegram notices (handovers, link-email, undelivered-reply notices).
+  registry.register('telegram_notify', makeTelegramNotify({ telegram: d.telegram, ...(d.logger ? { logger: d.logger } : {}) }));
 }
 
 export function registerOutboundPipeline(
@@ -82,6 +96,8 @@ export function registerOutboundPipeline(
     resolveAgentEmail?: () => Promise<string | undefined>;
     /** Agent registry for multi-agent outbound attribution (M1). */
     agents?: AgentsRepo;
+    /** How long a reply may wait on Guided Boost before the agent is told it was not sent. */
+    claimMaxAgeMs?: number;
   },
 ): void {
   const conversations = new ConversationsRepo(d.db);
@@ -97,13 +113,17 @@ export function registerOutboundPipeline(
   // Claim gate: an agent's reply must claim the guest before it is forwarded (owner-based ownership).
   registry.register(
     'gb_claim',
-    makeGbClaim({ conversations, gb: d.gb, outbox: d.outbox, telegram: d.telegram, ...resolver }),
+    makeGbClaim({
+      conversations, gb: d.gb, outbox: d.outbox, telegram: d.telegram, ...resolver,
+      ...(d.claimMaxAgeMs !== undefined ? { maxAgeMs: d.claimMaxAgeMs } : {}),
+    }),
   );
   // Release: an agent gives back a guest who turned out not to be theirs (multi-step ask/answer).
   registry.register(
     'gb_release',
-    makeGbRelease({ conversations, relays, agents, gb: d.gb, telegram: d.telegram, ...resolver }),
+    makeGbRelease({ db: d.db, outbox: d.outbox, conversations, relays, agents, gb: d.gb, telegram: d.telegram, ...resolver }),
   );
+  registry.register('telegram_notify', makeTelegramNotify({ telegram: d.telegram, ...(d.logger ? { logger: d.logger } : {}) }));
   registry.register(
     'wa_send_outbound',
     makeWaSendOutbound({

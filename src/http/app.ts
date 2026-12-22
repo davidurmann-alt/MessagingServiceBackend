@@ -16,6 +16,7 @@ import type { InboundEventsRepo } from '../db/inbound-events.repo.js';
 import type { OutboxRepo } from '../outbox/repo.js';
 import type { WhatsAppCloudProvider } from '../providers/whatsapp/provider.js';
 import type { TwilioWhatsAppProvider } from '../providers/whatsapp-twilio/provider.js';
+import type { WorkerHealth } from '../outbox/worker.js';
 
 export interface AppDeps {
   logger: FastifyBaseLogger;
@@ -50,6 +51,8 @@ export interface AppDeps {
   gb?: GuidedBoostClient;
   /** Primary agent email (GUIDED_BOOST_AGENT_EMAIL), for resolving the `/mine` caller. */
   agentEmail?: string;
+  /** Outbox worker heartbeats (per lane), shown on GET /admin/outbox. */
+  workerHealth?: () => WorkerHealth[];
 }
 
 export function buildApp(deps: AppDeps): FastifyInstance {
@@ -123,6 +126,8 @@ export function buildApp(deps: AppDeps): FastifyInstance {
         agents: deps.agentsRepo,
         conversations: deps.conversationsRepo,
         adminApiKey: deps.adminApiKey,
+        ...(deps.outboxRepo ? { outbox: deps.outboxRepo } : {}),
+        ...(deps.workerHealth ? { workerHealth: deps.workerHealth } : {}),
       }),
     );
   }

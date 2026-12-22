@@ -4,12 +4,21 @@ import type { OutboxHandler } from '../registry.js';
 import type { OutboxRepo } from '../repo.js';
 import type { TelegramSender } from './relay-to-telegram.js';
 import { resolveReplyingAgentEmail, type AgentEmailResolverDeps } from './resolve-agent-email.js';
+import { DeferJobError, incidentOf } from '../errors.js';
 
 export interface GbClaimDeps extends AgentEmailResolverDeps {
   conversations: ConversationsRepo;
   gb: Pick<GuidedBoostClient, 'claimGuest'>;
   outbox: OutboxRepo;
   telegram: TelegramSender;
+  /**
+   * How long a reply may wait for Guided Boost (identify still pending, GB unavailable) before we stop
+   * and tell the agent it was NOT sent. A reply delivered hours late is worse than an honest "resend".
+   */
+  maxAgeMs?: number;
+  /** Re-check interval while waiting for identify. */
+  pendingRetryMs?: number;
+  now?: () => Date;
 }
 
 export interface GbClaimPayload {
@@ -23,46 +32,81 @@ export interface GbClaimPayload {
   reason?: string;
 }
 
+const DEFAULT_MAX_AGE_MS = 10 * 60_000;
+const DEFAULT_PENDING_RETRY_MS = 15_000;
+
 /**
- * Claim gate: before an agent's reply is forwarded to the guest, the agent must OWN the guest.
+ * Claim gate (messaging.md §claim: "Send it before relaying the agent's message to the guest, and
+ * relay only on 200"). The reply reaches the guest ONLY after a won claim:
  *
- * - claimed (200) -> the reply is forwarded (wa_send_outbound) and ownership is recorded locally.
- * - lost (409)    -> the reply is NOT forwarded; the agent is told who holds the guest.
- * - 403           -> the chat isn't allowed to reply to this guest; not forwarded, the agent is told.
- * - 5xx/network   -> throw so the outbox retries (the reply is never dropped, never double-sent).
+ * - 200 (claimed / already) -> record ownership, forward (wa_send_outbound).
+ * - 409 (lost)              -> not forwarded; the agent is told who holds the guest.
+ * - 403                     -> not forwarded; the agent is told they can't reply to this guest.
+ * - agent unidentifiable    -> not forwarded; there is no agent_email to claim with.
+ * - identify pending / 404  -> wait (no retry budget used) up to maxAgeMs, then tell the agent.
+ * - 5xx / network           -> retry; incident (revoked key) -> pause; both bounded by maxAgeMs.
  *
  * Forwarding reuses the stable `wasend:tg:<chat>:<messageId>` key, so claim + send stay idempotent.
  */
 export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
+  const maxAge = deps.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  const pendingRetry = deps.pendingRetryMs ?? DEFAULT_PENDING_RETRY_MS;
+  const now = deps.now ?? (() => new Date());
+
   return async (job) => {
     const p = job.payload as GbClaimPayload;
+    const isTakeover = p.mode === 'take';
+    const tooOld = () => !!job.createdAt && now().getTime() - new Date(job.createdAt).getTime() > maxAge;
+    const notSent = (why: string) =>
+      deps.telegram.send(
+        p.replyChatId,
+        isTakeover ? `⚠️ Takeover not completed — ${why}` : `⚠️ Your reply was NOT sent — ${why} Please send it again.`,
+      );
+
     const convo = await deps.conversations.getById(p.conversationId);
     if (!convo) throw new Error(`gb_claim: conversation ${p.conversationId} not found`);
 
+    // The sequence point of this reply: keeps several replies to one guest in the order written (M6).
     const forward = () =>
       deps.outbox.enqueue({
         type: 'wa_send_outbound',
-        payload: { conversationId: p.conversationId, text: p.text, replyChatId: p.replyChatId },
+        payload: {
+          conversationId: p.conversationId,
+          text: p.text,
+          replyChatId: p.replyChatId,
+          ...(job.createdAt ? { seqAt: new Date(job.createdAt).toISOString() } : {}),
+        },
         idempotencyKey: `wasend:tg:${p.replyChatId}:${p.telegramMessageId}`,
       });
 
-    // Identify hasn't resolved the GB conversation yet — we can't claim. Retry briefly, then forward
-    // best-effort so an agent's reply is never stuck behind a slow identify.
+    // Identify hasn't resolved the GB conversation yet, so ownership is unknown and a claim impossible.
+    // Wait for it — never forward on a guess.
     if (!convo.gbConversationId) {
-      if (job.attempts < 3) throw new Error('gb_claim: gb conversation not resolved yet');
-      await forward();
-      return;
-    }
-
-    const isTakeover = p.mode === 'take';
-    const agentEmail = await resolveReplyingAgentEmail(deps, p.replyChatId);
-    if (!agentEmail) {
-      // A takeover must be attributable; an ordinary reply we forward best-effort rather than drop.
-      if (isTakeover) {
-        await deps.telegram.send(p.replyChatId, "⚠️ Couldn't identify you as an agent — ask an admin to link your chat.");
+      if (tooOld()) {
+        await notSent("the guest isn't identified with Guided Boost yet (it may be unavailable).");
         return;
       }
-      await forward();
+      throw new DeferJobError(pendingRetry, 'gb_claim: gb conversation not resolved yet');
+    }
+
+    const agentEmail = await resolveReplyingAgentEmail(deps, p.replyChatId);
+    if (!agentEmail) {
+      // The primary agent's email may come from GB discovery (no GUIDED_BOOST_AGENT_EMAIL). If GB is
+      // briefly unreachable that lookup fails — an outage, not an identity problem — so wait like any
+      // other GB outage rather than telling them to "get linked".
+      const discoveredPrimary =
+        !deps.agentEmail && !!deps.resolveAgentEmail && !!deps.agentChatId && String(p.replyChatId) === String(deps.agentChatId);
+      if (discoveredPrimary && !tooOld()) {
+        throw new DeferJobError(pendingRetry, 'gb_claim: primary agent email not discoverable yet (Guided Boost unavailable?)');
+      }
+      // No agent_email means no claim, and no claim means no send. (Previously an ordinary reply was
+      // forwarded anyway, bypassing ownership for chats authorized only by the bootstrap allowlist.)
+      await deps.telegram.send(
+        p.replyChatId,
+        isTakeover
+          ? "⚠️ Couldn't identify you as an agent — ask an admin to link your chat."
+          : "⚠️ Your reply was NOT sent — couldn't identify you as an agent. Ask an admin to link your chat.",
+      );
       return;
     }
 
@@ -77,14 +121,32 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
       });
     } catch (err) {
       const status = (err as { status?: number } | null)?.status;
-      if (status === 403) {
+      if (incidentOf(err) === undefined && status === 403) {
         await deps.telegram.send(
           p.replyChatId,
           "⚠️ You're not set up to reply to this guest. Ask an admin to add you to the brand.",
         );
         return;
       }
-      throw err; // 5xx / network — retry
+      // 404 "no lead for this conversation: call identify first" — the same wait as identify pending.
+      if (status === 404) {
+        if (tooOld()) {
+          await notSent("Guided Boost doesn't have this guest's enquiry yet.");
+          return;
+        }
+        throw new DeferJobError(pendingRetry, 'gb_claim: GB has no lead for this conversation yet (404)');
+      }
+      const transient = incidentOf(err) !== undefined || (err as { retryable?: unknown } | null)?.retryable !== false;
+      if (transient) {
+        if (tooOld()) {
+          await notSent('Guided Boost is unavailable, so ownership could not be confirmed.');
+          return;
+        }
+        throw err; // retry (5xx/network) or pause (incident)
+      }
+      // Any other permanent rejection (400): tell the agent, then dead-letter for operator visibility.
+      await notSent('Guided Boost rejected the claim.');
+      throw err;
     }
 
     if (claim.claimed) {

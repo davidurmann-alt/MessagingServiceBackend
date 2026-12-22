@@ -229,6 +229,48 @@ describe('registry-based Telegram reply authorization', () => {
     await app.close();
   });
 
+  it('H1: two agents cannot discover each other\'s guests by writing without replying to a card', async () => {
+    const SUE = 710710;
+    const LAT = 720720;
+    await registerAgent('sue@hw.test', SUE);
+    await registerAgent('latisha@hw.test', LAT);
+    // Each agent owns one guest; Latisha's guest is the most recent inbound system-wide.
+    const sueGuest = await seedConv('15551110001');
+    const latGuest = await seedConv('15552220002');
+    await h.db.execute(sql`update conversations set owner_email = 'sue@hw.test', assignment_state = 'assigned', last_inbound_at = '2026-01-01T00:00:00Z' where id = ${sueGuest}`);
+    await h.db.execute(sql`update conversations set owner_email = 'latisha@hw.test', assignment_state = 'assigned', last_inbound_at = '2026-12-01T00:00:00Z' where id = ${latGuest}`);
+    const app = makeApp({ replyChatIds: [String(BOOT)] });
+    await app.ready();
+
+    const s = await post(app, { message_id: 30, text: 'anyone there?' }, SUE, 30);
+    const l = await post(app, { message_id: 31, text: 'hello?' }, LAT, 31);
+    expect(s.statusCode).toBe(200);
+    expect(l.statusCode).toBe(200);
+
+    const toSue = sent.filter((m) => String(m.chatId) === String(SUE));
+    const toLat = sent.filter((m) => String(m.chatId) === String(LAT));
+    expect(toSue.map((m) => m.text)).toEqual(["Reply to a guest's message card to send a response."]);
+    expect(toLat.map((m) => m.text)).toEqual(["Reply to a guest's message card to send a response."]);
+    // Neither agent sees either guest's phone, the brand, or a conversation id.
+    for (const m of [...toSue, ...toLat]) {
+      expect(m.text).not.toMatch(/15551110001|15552220002|HW|#conv:/);
+      expect(m.text).not.toContain(sueGuest);
+      expect(m.text).not.toContain(latGuest);
+    }
+    // Nothing was queued and no confirm prompt was stored that could later send to someone's guest.
+    expect(await claimJobs()).toHaveLength(0);
+    expect((await rows('telegram_relays')).filter((r) => r.kind === 'pending_confirm')).toHaveLength(0);
+
+    // The valid path is untouched: replying to her own card still goes through the claim gate.
+    await seedRelay(SUE, 140, sueGuest);
+    const ok = await replyToCard(app, SUE, 140, sueGuest, 'hi Sue\'s guest', 32);
+    expect(ok.statusCode).toBe(200);
+    const j = await claimJobs();
+    expect(j).toHaveLength(1);
+    expect(j[0].payload).toMatchObject({ conversationId: sueGuest, replyChatId: String(SUE) });
+    await app.close();
+  });
+
   it('end-to-end: an unauthorized chat links via the verified sign-up flow, then can use a permitted command', async () => {
     const app = makeApp({ replyChatIds: [String(BOOT)] }); // NEW is not authorized at first
     await app.ready();

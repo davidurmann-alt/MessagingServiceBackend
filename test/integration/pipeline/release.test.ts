@@ -12,6 +12,7 @@ import { TelegramRelaysRepo } from '../../../src/db/telegram-relays.repo.js';
 import { AgentsRepo } from '../../../src/db/agents.repo.js';
 import { FakeGuidedBoostClient } from '../../../src/guidedboost/fake-client.js';
 import { FakeTelegram } from './helpers.js';
+import { classifyTelegramFailure } from '../../../src/providers/telegram/errors.js';
 
 const AGENT_CHAT = '555'; // the releasing agent (Sue)
 const SUE = 'sue@hw.test';
@@ -101,15 +102,47 @@ describe('release flow end-to-end (worker)', () => {
     expect(handover!.text).toMatch(/Rafael's guest/);
   });
 
-  it("refuses a release from an agent who is not the current owner", async () => {
+  it("refuses a release from an agent who is not the current owner (Guided Boost decides: 409)", async () => {
+    gb.setOwner('gbc-1', { name: 'Sue', email: SUE }); // GB's view: Sue owns the guest
     const before = gb.releases.length; // the fake persists across tests; measure the delta
     await outbox.enqueue({
       type: 'gb_release',
-      payload: { conversationId: convoId, note: 'n', replyChatId: RAFAEL_CHAT, telegramMessageId: '12' },
+      payload: { conversationId: convoId, note: 'not mine', replyChatId: RAFAEL_CHAT, telegramMessageId: '12' },
       idempotencyKey: 'release:tg:other:12',
     });
     await drain(3);
-    expect(gb.releases.length).toBe(before); // never called GB
-    expect(telegram.sends.some((x) => String(x.chatId) === RAFAEL_CHAT && /only the agent who currently has/i.test(x.text))).toBe(true);
+    expect(gb.releases.length).toBe(before + 1); // GB consulted (the local copy may be stale) ...
+    // ... GB refused, nothing changed, and Rafael is told he isn't the owner.
+    expect(telegram.sends.some((x) => String(x.chatId) === RAFAEL_CHAT && /not the owner/i.test(x.text))).toBe(true);
+    const convo = (await q(`select owner_email from conversations where id = '${convoId}'`))[0]!;
+    expect(convo.owner_email).toBe(SUE);
+  });
+
+  it('M3: once GB released, a failing handover notice is retried on its own — release is never repeated', async () => {
+    gb.setOwner('gbc-1', { name: 'Sue', email: SUE });
+    gb.setGuestEmailOwner('maya@example.org', RAFAEL);
+    // Rafael's chat is temporarily unreachable (transient Telegram error) exactly once.
+    let failOnce = true;
+    const realSend = telegram.send.bind(telegram);
+    telegram.send = async (chatId, text) => {
+      if (failOnce && String(chatId) === RAFAEL_CHAT) {
+        failOnce = false;
+        throw classifyTelegramFailure('sendMessage', 502, 'Bad Gateway');
+      }
+      return realSend(chatId, text);
+    };
+    const before = gb.releases.length;
+    await outbox.enqueue({
+      type: 'gb_release',
+      payload: { conversationId: convoId, note: "Rafael's guest", guestEmail: 'maya@example.org', replyChatId: AGENT_CHAT, telegramMessageId: '13' },
+      idempotencyKey: 'release:tg:555:13',
+    });
+    await drain(6);
+    telegram.send = realSend;
+    expect(gb.releases.length).toBe(before + 1); // released exactly ONCE despite the notice failure
+    const handovers = telegram.sends.filter((x) => String(x.chatId) === RAFAEL_CHAT && /handed to you/.test(x.text));
+    expect(handovers).toHaveLength(1); // delivered on retry, exactly once
+    expect(telegram.sends.filter((x) => String(x.chatId) === AGENT_CHAT && /Released/.test(x.text))).toHaveLength(1);
+    expect((await q(`select owner_email from conversations where id = '${convoId}'`))[0]!.owner_email).toBe(RAFAEL.email);
   });
 });

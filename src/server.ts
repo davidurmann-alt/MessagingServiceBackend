@@ -8,7 +8,9 @@ import { ConversationsRepo } from './db/conversations.repo.js';
 import { TelegramRelaysRepo } from './db/telegram-relays.repo.js';
 import { InboundEventsRepo } from './db/inbound-events.repo.js';
 import { AgentsRepo } from './db/agents.repo.js';
-import { syncAgentsFromGuidedBoost } from './usecases/sync-agents.js';
+import { refreshAgentRegistry } from './usecases/refresh-registry.js';
+import { AlertThrottle } from './alerting/throttle.js';
+import { DELIVERY_LANE, GB_LANE } from './outbox/lanes.js';
 import { createShutdown } from './lifecycle/shutdown.js';
 import { OutboxRepo } from './outbox/repo.js';
 import { HandlerRegistry } from './outbox/registry.js';
@@ -51,7 +53,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   const logger = createLogger(config.LOG_LEVEL);
-  const handle = await getDb(config);
+  const handle = await getDb(config, {
+    statementTimeoutMs: config.DB_STATEMENT_TIMEOUT_MS,
+    connectionTimeoutMs: config.DB_CONNECTION_TIMEOUT_MS,
+    // An idle client dropped by a failover: pg discards it; log only (message, no connection string).
+    onPoolError: (err) => logger.warn({ event: 'db_pool_idle_client_error', err: err.message }, 'postgres idle client error (client discarded)'),
+  });
   await runMigrations(handle);
   const telegram = config.TELEGRAM_BOT_TOKEN
     ? new TelegramProvider({
@@ -70,33 +77,34 @@ async function main(): Promise<void> {
   });
   const outboxRepo = new OutboxRepo(handle.db, config.OUTBOX_VISIBILITY_TIMEOUT_MS);
 
-  // M0: agent registry. Best-effort bootstrap — sync the GB roster, backfill the configured (David)
-  // agent, and flag admins. Never fatal: a GB outage leaves the registry untouched and boot continues.
+  // Agent registry: sync the GB roster, backfill the configured primary agent, reconcile the admin set.
+  // Runs at boot and then on a timer so a disabled agent or a removed admin loses access without a
+  // restart. Never fatal: a GB outage leaves the registry untouched and boot continues.
   const agentsRepo = new AgentsRepo(handle.db, logger);
-  try {
-    const syncRes = await syncAgentsFromGuidedBoost({ gb, agents: agentsRepo, brand: config.DEFAULT_BRAND, logger });
-    const primaryEmail = config.GUIDED_BOOST_AGENT_EMAIL ?? (await identity.getAgentEmail().catch(() => undefined));
-    if (primaryEmail && effectiveChatId) {
-      // Reclaim David's configured identity ONLY when a successful roster pull did not list him. If GB
-      // returned him (enabled OR disabled), the sync already wrote the correct active state and we must
-      // respect an explicit enabled:false rather than force him back on. A failed/empty pull (ok:false
-      // or absent) leaves his existing row untouched here; a brand-new row is always created active.
-      const absentFromRoster = syncRes.ok && !syncRes.seenEmails.includes(primaryEmail);
-      await agentsRepo.ensureConfiguredAgent({
-        agentEmail: primaryEmail,
-        telegramChatId: effectiveChatId,
-        isAdmin: true,
-        reactivate: absentFromRoster,
-      });
-    }
-    const adminEmails = dedupeChatIds([
-      ...(primaryEmail ? [primaryEmail] : []),
-      ...parseChatIds(config.ADMIN_AGENT_EMAILS),
-    ]);
-    if (adminEmails.length) await agentsRepo.setAdmins(adminEmails);
-  } catch (err) {
-    logger.warn({ err: (err as Error).message }, 'agent registry bootstrap failed (non-fatal)');
+  const refreshRegistry = () =>
+    refreshAgentRegistry({
+      gb,
+      agents: agentsRepo,
+      brand: config.DEFAULT_BRAND,
+      logger,
+      ...(config.GUIDED_BOOST_AGENT_EMAIL ? { configuredPrimaryEmail: config.GUIDED_BOOST_AGENT_EMAIL } : {}),
+      discoverPrimaryEmail: () => identity.getAgentEmail(),
+      ...(effectiveChatId ? { primaryChatId: effectiveChatId } : {}),
+      adminEmails: parseChatIds(config.ADMIN_AGENT_EMAILS),
+    });
+  await refreshRegistry();
+  let registryTimer: NodeJS.Timeout | undefined;
+  let registryRefreshing = false;
+  if (config.AGENT_SYNC_INTERVAL_MS > 0) {
+    registryTimer = setInterval(() => {
+      if (registryRefreshing) return; // never overlap a slow refresh
+      registryRefreshing = true;
+      void refreshRegistry().finally(() => { registryRefreshing = false; });
+    }, config.AGENT_SYNC_INTERVAL_MS);
+    registryTimer.unref();
   }
+  // Declared before the app so readiness and /admin/outbox can report on them once started.
+  let workers: OutboxWorker[] = [];
 
   const app = buildApp({
     logger,
@@ -140,10 +148,13 @@ async function main(): Promise<void> {
     // Reply-authorized set: the primary agent ALWAYS plus any opt-in TELEGRAM_REPLY_CHAT_IDS. Unset =>
     // just the primary agent (receive-only for everyone else). Extra repliers are not attributed to David.
     replyChatIds: dedupeChatIds([effectiveChatId ?? '', ...parseChatIds(config.TELEGRAM_REPLY_CHAT_IDS)]),
+    // Ready = DB reachable AND every outbox lane is making progress. A stuck worker (which `select 1`
+    // alone can't see) fails readiness instead of silently halting delivery.
     checkReady: async () => {
       await handle.db.execute(sql`select 1`);
-      return true;
+      return workers.length > 0 && workers.every((w) => w.health().healthy);
     },
+    workerHealth: () => workers.map((w) => w.health()),
   });
   if (!config.META_APP_SECRET) {
     app.log.warn('META_APP_SECRET not set: /webhooks/whatsapp is NOT registered');
@@ -175,6 +186,7 @@ async function main(): Promise<void> {
     relayChatIds,
     // Registry resolves routing.recipients (agent emails) to private chats for owner-based routing.
     agents: agentsRepo,
+    identifyWaitMs: config.RELAY_IDENTIFY_WAIT_MS,
   };
   // Outbound provider selection. Default 'meta' preserves existing behavior; 'twilio' routes sends
   // through the Twilio REST sender with an explicit From address (no Messaging Service SID). The
@@ -215,24 +227,71 @@ async function main(): Promise<void> {
     // M1: resolve the replying agent's email from the registry for correct per-agent attribution.
     agents: agentsRepo,
     whatsapp: outboundWhatsapp,
+    claimMaxAgeMs: config.CLAIM_MAX_AGE_MS,
   });
-  const worker = new OutboxWorker({
-    repo: outboxRepo,
-    registry,
-    alerter: new TelegramAlerter(telegram, effectiveChatId, logger),
+  // Two lanes over one outbox: guest/agent delivery never waits behind Guided Boost calls. Each lane
+  // claims only as many jobs as it can start (batch = concurrency), so no claimed job sits waiting
+  // while its visibility timeout runs out. One alert throttle across lanes: one alert per incident.
+  const alertThrottle = new AlertThrottle(10 * 60_000);
+  const alerter = new TelegramAlerter(telegram, effectiveChatId, logger);
+  const makeWorker = (lane: typeof DELIVERY_LANE | typeof GB_LANE, concurrency: number) =>
+    new OutboxWorker({
+      repo: outboxRepo,
+      registry,
+      alerter,
+      alertThrottle,
+      logger,
+      lane,
+      concurrency,
+      batchSize: concurrency,
+      jobTimeoutMs: config.OUTBOX_JOB_TIMEOUT_MS,
+      incidentRetryMs: config.OUTBOX_INCIDENT_RETRY_MS,
+      stopTimeoutMs: config.SHUTDOWN_GRACE_MS,
+      maxAttempts: config.OUTBOX_MAX_ATTEMPTS,
+      backoffBaseMs: config.OUTBOX_BACKOFF_BASE_MS,
+      pollIntervalMs: config.OUTBOX_POLL_INTERVAL_MS,
+    });
+  workers = [
+    makeWorker(DELIVERY_LANE, config.OUTBOX_DELIVERY_CONCURRENCY),
+    makeWorker(GB_LANE, config.OUTBOX_GB_CONCURRENCY),
+  ];
+  for (const w of workers) w.start();
+
+  // Single deterministic sequence: stop HTTP, drain every lane (in parallel, within the grace period),
+  // then close the DB — but only if nothing is still running against it.
+  const shutdown = createShutdown({
+    app,
+    worker: {
+      stop: async () => {
+        if (registryTimer) clearInterval(registryTimer);
+        const drained = await Promise.all(workers.map((w) => w.stop()));
+        return drained.every(Boolean);
+      },
+    },
+    db: handle,
     logger,
-    maxAttempts: config.OUTBOX_MAX_ATTEMPTS,
-    backoffBaseMs: config.OUTBOX_BACKOFF_BASE_MS,
-    pollIntervalMs: config.OUTBOX_POLL_INTERVAL_MS,
   });
-  worker.start();
-  // Single deterministic sequence: stop HTTP, drain the worker, close the DB.
-  const shutdown = createShutdown({ app, worker, db: handle, logger });
   for (const sig of ['SIGTERM', 'SIGINT'] as const) {
     process.once(sig, () => {
       void shutdown().then(() => process.exit(0));
     });
   }
+  // A fatal error leaves the process in an unknown state: stop taking work, drain what we can within
+  // the grace period, and exit non-zero so the platform restarts a clean instance. Never resume.
+  let fatal = false;
+  const onFatal = (origin: string) => (err: unknown) => {
+    if (fatal) return;
+    fatal = true;
+    logger.fatal(
+      { event: 'process_fatal', origin, err: err instanceof Error ? { name: err.name, message: err.message, stack: err.stack } : String(err) },
+      'fatal process error; shutting down',
+    );
+    const hardStop = setTimeout(() => process.exit(1), config.SHUTDOWN_GRACE_MS + 5_000);
+    hardStop.unref();
+    void shutdown().finally(() => process.exit(1));
+  };
+  process.on('unhandledRejection', onFatal('unhandledRejection'));
+  process.on('uncaughtException', onFatal('uncaughtException'));
   await app.listen({ port: config.PORT, host: '0.0.0.0' });
 }
 

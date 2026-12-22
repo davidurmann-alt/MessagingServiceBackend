@@ -1,3 +1,7 @@
+import type { Db } from '../../db/client.js';
+import type { OutboxRepo } from '../repo.js';
+import { enqueueNotices } from './telegram-notify.js';
+import { incidentOf } from '../errors.js';
 import type { ConversationsRepo } from '../../db/conversations.repo.js';
 import type { TelegramRelaysRepo } from '../../db/telegram-relays.repo.js';
 import type { AgentsRepo } from '../../db/agents.repo.js';
@@ -7,6 +11,8 @@ import type { TelegramSender } from './relay-to-telegram.js';
 import { resolveReplyingAgentEmail, type AgentEmailResolverDeps } from './resolve-agent-email.js';
 
 export interface GbReleaseDeps extends AgentEmailResolverDeps {
+  db: Db;
+  outbox: OutboxRepo;
   conversations: ConversationsRepo;
   relays: TelegramRelaysRepo;
   gb: Pick<GuidedBoostClient, 'releaseGuest'>;
@@ -56,11 +62,9 @@ export function makeGbRelease(deps: GbReleaseDeps): OutboxHandler {
       await notify("⚠️ Couldn't identify you as an agent — ask an admin to link your chat.");
       return;
     }
-    // Only the current owner may release. GB also enforces this (409); the local check gives a clear message.
-    if (convo.ownerEmail && convo.ownerEmail !== agentEmail) {
-      await notify('🔒 Only the agent who currently has this guest can release them.');
-      return;
-    }
+    // Only the current owner may release, and Guided Boost is the authority on who that is (409
+    // otherwise). The local owner copy is a cache that can be stale (a claim or CRM change it hasn't
+    // seen yet), so it is NOT used to refuse here: that could block the real owner.
 
     let res: Awaited<ReturnType<GuidedBoostClient['releaseGuest']>>;
     try {
@@ -80,38 +84,55 @@ export function makeGbRelease(deps: GbReleaseDeps): OutboxHandler {
         await notify(`⚠️ Release not accepted${why ? `: ${why}` : ' — check the note or the colleague you named.'}`);
         return;
       }
-      if (status === 409) {
-        await notify("🔒 You can't release this guest — you're not the owner, or a booked call must be moved first.");
+      // GB also returns 403 "<email> is not an agent" from release (messaging-ownership.server.ts), though
+      // messaging.md lists only 400/409. Tell the agent; a key-scope 403 is an incident and pauses instead.
+      if (status === 403 && !incidentOf(err)) {
+        await notify("⚠️ You're not set up as an agent for this guest's brand, so the release wasn't made. Ask an admin.");
         return;
       }
-      throw err; // 5xx / network — retry
+      if (status === 409) {
+        // A retry of a job whose release GB already applied (but whose local commit was lost to a
+        // crash) also lands here: the agent is no longer the owner. Say so rather than claim failure.
+        await notify(
+          job.attempts > 0
+            ? '🔒 Guided Boost no longer shows you as this guest\'s owner — the release may already have gone through. Check /mine.'
+            : "🔒 You can't release this guest — you're not the owner, or a booked call must be moved first.",
+        );
+        return;
+      }
+      throw err; // 5xx / network — retry; an incident (revoked key) pauses the job
     }
 
     if (res.released) {
-      // Clear/transfer local ownership to match GB's returned owner (owner, agent-held, or pool).
-      await deps.conversations.setRouting(p.conversationId, {
-        ownerEmail: res.owner?.email ?? null,
-        ownerName: res.owner?.name ?? null,
-        assignmentState: res.owner ? 'assigned' : 'unassigned',
-        routingTo: res.routing?.to ?? null,
-        routingRecipients: res.routing?.recipients ?? null,
-      });
       const dest =
         res.to === 'owner' ? "Sent to the guest's own agent." :
         res.to === 'agent' ? 'Sent to the colleague you named.' :
         'Back to the team.';
-      await notify(`✅ Released. ${dest}`);
-      // Hand the note + guest to the new recipients' private chats.
       const recipients = res.routing?.recipients ?? [];
-      if (recipients.length > 0) {
-        const chats = await deps.agents.findActiveChatIdsByEmails(recipients.map((r) => r.agentEmail));
-        for (const chat of chats) {
-          await deps.telegram.send(
-            chat,
-            `🔄 Guest handed to you — ${p.note}\n📞 ${convo.waPhone}\n#conv:${p.conversationId}`,
-          );
-        }
-      }
+      const chats = recipients.length > 0
+        ? await deps.agents.findActiveChatIdsByEmails(recipients.map((r) => r.agentEmail))
+        : [];
+      // GB has applied the release. Commit the new routing AND every notice (the releasing agent's
+      // confirmation + one handover per recipient) in ONE transaction. From here nothing can make us
+      // call release again: a Telegram failure only retries that one notice job.
+      await deps.db.transaction(async (tx) => {
+        const exec = tx as unknown as Db;
+        await deps.conversations.setRouting(p.conversationId, {
+          ownerEmail: res.owner?.email ?? null,
+          ownerName: res.owner?.name ?? null,
+          assignmentState: res.owner ? 'assigned' : 'unassigned',
+          routingTo: res.routing?.to ?? null,
+          routingRecipients: res.routing?.recipients ?? null,
+        }, exec);
+        await enqueueNotices(deps.outbox, [{ chatId: p.replyChatId, text: `✅ Released. ${dest}` }],
+          { purpose: 'release_confirm', keyPrefix: `release:${job.id}:confirm` }, exec);
+        await enqueueNotices(
+          deps.outbox,
+          chats.map((chatId) => ({ chatId, text: `🔄 Guest handed to you — ${p.note}\n📞 ${convo.waPhone}\n#conv:${p.conversationId}` })),
+          { purpose: 'release_handover', keyPrefix: `release:${job.id}:handover` },
+          exec,
+        );
+      });
       return;
     }
 

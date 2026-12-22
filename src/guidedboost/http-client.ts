@@ -67,6 +67,20 @@ function isRetryable(status: number, retry404: boolean): boolean {
   return status === 404 && retry404;
 }
 
+/**
+ * Failures about the service's ACCESS to GB rather than one request (GB lead-api.server.ts `authorize`):
+ *  - 401: the key is missing/wrong/revoked.
+ *  - 403 whose error starts "This key ...": the key is not scoped for this call or path. Other 403s
+ *    (e.g. claim's "<email> is not an agent on the team") are about the request and stay permanent.
+ *  - 503: GB "not configured" or a messaging migration not applied ("keep the message and retry").
+ */
+function incidentFor(status: number, body: Record<string, unknown> | undefined): GuidedBoostHttpError['incident'] {
+  if (status === 401) return 'guided_boost_auth';
+  if (status === 403 && typeof body?.error === 'string' && /^This key\b/.test(body.error)) return 'guided_boost_scope';
+  if (status === 503) return 'guided_boost_unavailable';
+  return undefined;
+}
+
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
@@ -135,6 +149,7 @@ async function call(
       `Guided Boost ${method} ${path} failed: ${res.status} ${text.slice(0, MAX_BODY_IN_ERROR)}`,
       isRetryable(res.status, co.retry404 ?? false),
       bodyObj,
+      incidentFor(res.status, bodyObj),
     );
   }
   return { status: res.status, data: data ?? {} };
