@@ -1,47 +1,57 @@
 import type { FastifyInstance } from 'fastify';
 import { inRequestContext } from '../../logging/request-context.js';
 import { handleTelegramReply, type TelegramReplyDeps } from '../../usecases/handle-telegram-reply.js';
-import { handleAgentSignup, isSignupTrigger, type AgentSignupDeps } from '../../usecases/handle-agent-signup.js';
+import {
+  handleAgentSignup,
+  isPrivateChat,
+  isSignupTrigger,
+  sendSignupPrompt,
+  type AgentSignupDeps,
+} from '../../usecases/handle-agent-signup.js';
 import type { TelegramProvider } from '../../providers/telegram/provider.js';
 
 export type TelegramWebhookDeps = TelegramReplyDeps & {
   provider: TelegramProvider;
-  /** Primary authorized agent chat (back-compat). Always allowed to reply. */
+  /**
+   * Primary admin chat (TELEGRAM_AGENT_CHAT_ID, or the one discovered from Guided Boost). The ONLY chat
+   * the environment authorizes: a DB-independent fallback so the primary admin keeps working before
+   * the registry is populated or while it is unreachable. Every other chat must be a registered agent.
+   */
   agentChatId?: string;
-  /** Full set of reply-authorized chats (incl. the agent). When set, supersedes agentChatId for the allowlist. */
+  /**
+   * Legacy TELEGRAM_REPLY_CHAT_IDS. No longer authorizes anyone (messaging.md: the agent registry is the
+   * authority; agents link themselves via sign-up). Accepted for wiring compatibility only.
+   */
   replyChatIds?: string[];
-  /** Agent sign-up (agent-link). When set, sign-up runs for ANY chat, ahead of the reply allowlist. */
+  /** Agent sign-up (agent-link). When set, sign-up runs for ANY chat, ahead of authorization. */
   signup?: AgentSignupDeps;
 };
 
+/** Who is this chat? The registry decides; the environment only vouches for the primary admin chat. */
+type ChatStanding = 'agent' | 'primary' | 'unregistered' | 'unknown';
+
 export function telegramWebhookRoutes(deps: TelegramWebhookDeps) {
-  // Static bootstrap allowlist: the configured primary agent (agentChatId) plus any explicit
-  // TELEGRAM_REPLY_CHAT_IDS. Retained as a DB-INDEPENDENT bootstrap so the primary/configured agents
-  // are authorized from first boot — before anyone has linked, and even if the registry is empty or
-  // momentarily unavailable. It is a floor, never the ceiling: the registry grants the rest.
-  const bootstrap = new Set(
-    (deps.replyChatIds ?? (deps.agentChatId ? [deps.agentChatId] : [])).map((id) => String(id)),
-  );
+  const primaryChatId = deps.agentChatId ? String(deps.agentChatId) : undefined;
 
   /**
-   * May this Telegram chat drive agent commands? Authorized when EITHER it is in the static bootstrap
-   * allowlist, OR it maps to an ACTIVE agent in the persisted registry. The only ways a chat reaches
-   * the registry are the config backfill (David's explicit setup) and the verified agent-link flow
-   * (contact.user_id === from.id + GB linked:true); typing an email, phone or username never does.
-   * Fails CLOSED: an unknown chat stays unauthorized, and a registry lookup error does not open it.
+   * The registry is the authority (messaging.md, "Connecting an agent"): a chat may drive agent
+   * commands when it maps to an ACTIVE agent. A chat reaches the registry only through GB's roster sync
+   * or the verified agent-link flow (contact.user_id === from.id + GB linked:true); typing an email,
+   * phone or username never does. The primary admin chat is the single environment fallback.
+   * Fails CLOSED: a registry error never authorizes a non-primary chat ('unknown').
    */
-  const isAuthorizedChat = async (chatId: string, log: FastifyInstance['log']): Promise<boolean> => {
-    if (bootstrap.has(chatId)) return true; // config/back-compat floor; needs no DB
-    if (!deps.agents) return false;
-    try {
-      const agent = await deps.agents.findByChatId(chatId);
-      return !!agent?.active; // a deactivated or unmapped chat is not authorized via the registry
-    } catch (err) {
-      // Registry/DB unavailable: fail closed. The bootstrap floor already passed above and needs no DB,
-      // so the configured agent keeps working; only registry-only agents are briefly unauthorized.
-      log.error({ err }, 'agent registry lookup failed during reply authorization');
-      return false;
+  const standingOf = async (chatId: string, log: FastifyInstance['log']): Promise<ChatStanding> => {
+    if (deps.agents) {
+      try {
+        const agent = await deps.agents.findByChatId(chatId);
+        if (agent?.active) return 'agent';
+      } catch (err) {
+        log.error({ err }, 'agent registry lookup failed during reply authorization');
+        return chatId === primaryChatId ? 'primary' : 'unknown';
+      }
     }
+    if (chatId === primaryChatId) return 'primary';
+    return 'unregistered';
   };
 
   return async function (app: FastifyInstance): Promise<void> {
@@ -52,7 +62,7 @@ export function telegramWebhookRoutes(deps: TelegramWebhookDeps) {
       }
       const inbound = deps.provider.parseUpdate(req.body);
       if (!inbound) return reply.code(200).send();
-      // Agent sign-up runs BEFORE the reply allowlist: a new agent is not authorized yet, and sharing a
+      // Agent sign-up runs BEFORE authorization: a new agent is not registered yet, and sharing a
       // contact (or /start) is how they become linked. It only ever calls agent-link + replies to them.
       if (deps.signup && isSignupTrigger(inbound)) {
         try {
@@ -63,10 +73,26 @@ export function telegramWebhookRoutes(deps: TelegramWebhookDeps) {
         }
         return reply.code(200).send();
       }
-      // Secret proves Telegram sent it, not which chat. Only an authorized chat may drive sends:
-      // the static bootstrap allowlist OR an active agent in the registry (how a newly linked agent
-      // becomes authorized without an env change or restart).
-      if (!(await isAuthorizedChat(String(inbound.chatId), req.log))) {
+      // Secret proves Telegram sent it, not which chat. Only a registered agent (or the primary admin
+      // chat) may drive sends.
+      const standing = await standingOf(String(inbound.chatId), req.log);
+      if (standing === 'unknown') {
+        // Registry unreachable for a non-primary chat: fail closed, and do not tell what may be a real
+        // agent to "sign up" either. (Unchanged behaviour: acknowledged silently.)
+        return reply.code(200).send();
+      }
+      if (standing === 'unregistered') {
+        // messaging.md step 1: a chat not in the agent list gets ONE thing only — the share-number button.
+        // Nothing about guests, conversations or the roster is revealed. Private chats only (Telegram
+        // cannot show a contact keyboard in a group). Best effort: a failed prompt is not redelivered,
+        // the person can simply write again.
+        if (deps.signup && isPrivateChat(inbound)) {
+          try {
+            await sendSignupPrompt(deps.signup.telegram, inbound.chatId);
+          } catch (err) {
+            req.log.warn({ err }, 'telegram sign-up prompt failed');
+          }
+        }
         return reply.code(200).send();
       }
       try {

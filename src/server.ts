@@ -145,8 +145,8 @@ async function main(): Promise<void> {
     gb,
     ...(config.GUIDED_BOOST_AGENT_EMAIL ? { agentEmail: config.GUIDED_BOOST_AGENT_EMAIL } : {}),
     agentChatId: effectiveChatId,
-    // Reply-authorized set: the primary agent ALWAYS plus any opt-in TELEGRAM_REPLY_CHAT_IDS. Unset =>
-    // just the primary agent (receive-only for everyone else). Extra repliers are not attributed to David.
+    // Who may reply is decided by the agent registry (sign-up / GB roster); the environment only vouches
+    // for the primary admin chat (agentChatId above). TELEGRAM_REPLY_CHAT_IDS no longer authorizes anyone.
     replyChatIds: dedupeChatIds([effectiveChatId ?? '', ...parseChatIds(config.TELEGRAM_REPLY_CHAT_IDS)]),
     // Ready = DB reachable AND every outbox lane is making progress. A stuck worker (which `select 1`
     // alone can't see) fails readiness instead of silently halting delivery.
@@ -158,6 +158,11 @@ async function main(): Promise<void> {
   });
   if (!config.META_APP_SECRET) {
     app.log.warn('META_APP_SECRET not set: /webhooks/whatsapp is NOT registered');
+  }
+  if (parseChatIds(config.TELEGRAM_REPLY_CHAT_IDS).length > 0) {
+    app.log.warn(
+      'TELEGRAM_REPLY_CHAT_IDS is set but no longer authorizes replies: those chats must link via Telegram sign-up (share contact)',
+    );
   }
   if (config.TWILIO_AUTH_TOKEN && !config.PUBLIC_BASE_URL) {
     app.log.warn(
@@ -172,8 +177,8 @@ async function main(): Promise<void> {
   // An unset agent chat id must fail like "not configured", never send to an empty chat.
   const agentChatId = effectiveChatId;
   // Relay recipient set (fan-out, who RECEIVES cards): the agent chat ALWAYS included, plus any extra
-  // chats from TELEGRAM_AGENT_CHAT_IDS. Who may REPLY is a separate set (replyChatIds, built above from
-  // TELEGRAM_REPLY_CHAT_IDS) — receiving a card does not by itself authorize replying.
+  // chats from TELEGRAM_AGENT_CHAT_IDS. Who may REPLY is decided separately (agent registry + primary
+  // admin chat) — receiving a card does not by itself authorize replying.
   const relayChatIds = dedupeChatIds([agentChatId ?? '', ...parseChatIds(config.TELEGRAM_AGENT_CHAT_IDS)]);
   const telegramReady = telegram && relayChatIds.length > 0 ? telegram : undefined;
   const pipelineDeps = {

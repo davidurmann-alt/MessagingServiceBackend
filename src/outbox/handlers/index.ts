@@ -72,7 +72,7 @@ export function registerInboundPipeline(
   registry.register('gb_record_inbound', makeGbRecordInbound({ conversations, messages, gb: d.gb }));
   registry.register('telegram_enrich', makeTelegramEnrich({ conversations, messages, relays, telegram: d.telegram }));
   // Non-blocking relay transcript logger (records bot↔agent lines in GB; idempotent on Telegram message id).
-  registry.register('gb_relay_log', makeGbRelayLog({ gb: d.gb }));
+  registry.register('gb_relay_log', makeGbRelayLog({ gb: d.gb, conversations }));
   // Link an unrecognised guest to their agent by an address they gave (guest-supplied email).
   registry.register(
     'gb_link_email',

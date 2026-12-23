@@ -48,10 +48,9 @@ export const envSchema = z.object({
   // Optional comma-separated list of ADDITIONAL receive-only relay recipients. The authorized agent
   // (TELEGRAM_AGENT_CHAT_ID / GB-discovered) is always included.
   TELEGRAM_AGENT_CHAT_IDS: optionalStr,
-  // TEMPORARY/opt-in: comma-separated chats additionally authorized to REPLY (drive WhatsApp sends).
-  // The primary agent (TELEGRAM_AGENT_CHAT_ID / GB-discovered) is always authorized regardless. Unset =>
-  // only the primary agent can reply. Replies from these extra chats are recorded in GB WITHOUT the
-  // primary agent's email (they are not attributed to David). Remove the var to restore receive-only.
+  // DEPRECATED: no longer authorizes replies (a boot warning is logged when set). Who may reply is the
+  // agent registry — agents link themselves via Telegram sign-up (share contact -> agent-link) — plus the
+  // primary admin chat (TELEGRAM_AGENT_CHAT_ID / GB-discovered) as the only environment fallback.
   TELEGRAM_REPLY_CHAT_IDS: optionalStr,
   TELEGRAM_WEBHOOK_SECRET: optionalStr,
 

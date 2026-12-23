@@ -12,7 +12,7 @@ import { buildApp } from '../../../src/http/app.js';
 
 const SECRET = 'tg-secret';
 const AGENT = 555; // David (primary agent)
-const NISHKA = 9103421297; // opt-in reply-authorized
+const NISHKA = 9103421297; // listed in TELEGRAM_REPLY_CHAT_IDS (legacy: no longer authorizes)
 const OTHER = 999; // never authorized
 
 let h: DbHandle;
@@ -84,7 +84,9 @@ const seedRelay = async (chatId: number, msgId: number, convId: string) =>
     sql`insert into telegram_relays (telegram_chat_id, telegram_message_id, conversation_id, kind) values (${String(chatId)}, ${String(msgId)}, ${convId}, ${'relay'})`,
   );
 
-describe('reply authorization via TELEGRAM_REPLY_CHAT_IDS', () => {
+// messaging.md: the agent registry decides who may reply; the environment only vouches for the primary
+// admin chat. TELEGRAM_REPLY_CHAT_IDS no longer authorizes (those agents link via sign-up instead).
+describe('reply authorization: primary admin chat + registry (TELEGRAM_REPLY_CHAT_IDS is legacy)', () => {
   it('David (primary agent) can still reply — enqueues outbound tagged with his chat', async () => {
     const c = await seedConv('15550001');
     await seedRelay(AGENT, 100, c);
@@ -95,14 +97,13 @@ describe('reply authorization via TELEGRAM_REPLY_CHAT_IDS', () => {
     expect(j[0].payload).toMatchObject({ conversationId: c, text: 'hi guest', replyChatId: String(AGENT) });
   });
 
-  it('Nishka can reply when explicitly enabled — outbound tagged with HER chat (for correct attribution)', async () => {
+  it('a chat listed only in TELEGRAM_REPLY_CHAT_IDS can NOT reply (must be a registered agent)', async () => {
     const c = await seedConv('15550001');
     await seedRelay(NISHKA, 200, c); // she replies to her own relayed card
     const r = await post(enabledApp, { message_id: 3, text: 'from nishka', reply_to_message: { message_id: 200, chat: { id: NISHKA } } }, NISHKA);
     expect(r.statusCode).toBe(200);
-    const j = await waJobs();
-    expect(j).toHaveLength(1);
-    expect(j[0].payload).toMatchObject({ conversationId: c, text: 'from nishka', replyChatId: String(NISHKA) });
+    expect(await waJobs()).toHaveLength(0);
+    expect(sent).toHaveLength(0); // no sign-up deps (no GB) in this app: silently ignored
   });
 
   it('Nishka CANNOT reply when TELEGRAM_REPLY_CHAT_IDS is unset (default app)', async () => {
@@ -125,7 +126,7 @@ describe('reply authorization via TELEGRAM_REPLY_CHAT_IDS', () => {
 
   it('an authorized chat still cannot trigger a send with an arbitrary (non reply-to) message', async () => {
     await seedConv('15550001');
-    const r = await post(enabledApp, { message_id: 6, text: 'just chatting' }, NISHKA); // no reply_to
+    const r = await post(enabledApp, { message_id: 6, text: 'just chatting' }, AGENT); // no reply_to
     expect(r.statusCode).toBe(200);
     expect(await waJobs()).toHaveLength(0); // never an immediate send
     expect(sent).toHaveLength(1);
@@ -135,7 +136,7 @@ describe('reply authorization via TELEGRAM_REPLY_CHAT_IDS', () => {
 
   it('a reply-to an unknown/invalid card does not trigger a send', async () => {
     await seedConv('15550001');
-    const r = await post(enabledApp, { message_id: 7, text: 'x', reply_to_message: { message_id: 42, chat: { id: NISHKA } } }, NISHKA);
+    const r = await post(enabledApp, { message_id: 7, text: 'x', reply_to_message: { message_id: 42, chat: { id: AGENT } } }, AGENT);
     expect(r.statusCode).toBe(200);
     expect(await waJobs()).toHaveLength(0);
     expect(sent[0].text).toContain("Couldn't match");

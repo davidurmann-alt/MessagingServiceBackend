@@ -4,13 +4,18 @@ import type { OutboxHandler } from '../registry.js';
 import type { OutboxRepo } from '../repo.js';
 import type { TelegramSender } from './relay-to-telegram.js';
 import { resolveReplyingAgentEmail, type AgentEmailResolverDeps } from './resolve-agent-email.js';
+import type { SignupTelegram } from '../../usecases/handle-agent-signup.js';
 import { DeferJobError, incidentOf } from '../errors.js';
 
 export interface GbClaimDeps extends AgentEmailResolverDeps {
   conversations: ConversationsRepo;
   gb: Pick<GuidedBoostClient, 'claimGuest'>;
   outbox: OutboxRepo;
-  telegram: TelegramSender;
+  /**
+   * sendContactRequest (the real provider has it) lets an unidentified agent link on the spot via the
+   * sign-up button (messaging.md "Connecting an agent"); without it the notice is sent as plain text.
+   */
+  telegram: TelegramSender & Partial<Pick<SignupTelegram, 'sendContactRequest'>>;
   /**
    * How long a reply may wait for Guided Boost (identify still pending, GB unavailable) before we stop
    * and tell the agent it was NOT sent. A reply delivered hours late is worse than an honest "resend".
@@ -99,14 +104,21 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
       if (discoveredPrimary && !tooOld()) {
         throw new DeferJobError(pendingRetry, 'gb_claim: primary agent email not discoverable yet (Guided Boost unavailable?)');
       }
-      // No agent_email means no claim, and no claim means no send. (Previously an ordinary reply was
-      // forwarded anyway, bypassing ownership for chats authorized only by the bootstrap allowlist.)
-      await deps.telegram.send(
-        p.replyChatId,
-        isTakeover
-          ? "⚠️ Couldn't identify you as an agent — ask an admin to link your chat."
-          : "⚠️ Your reply was NOT sent — couldn't identify you as an agent. Ask an admin to link your chat.",
-      );
+      // No agent_email means no claim, and no claim means no send. Offer the sign-up flow (share-number
+      // button -> agent-link) so the agent can link this chat themselves, instead of "ask an admin".
+      const text = isTakeover
+        ? "⚠️ Takeover not completed — we couldn't identify you as an agent. Tap the button below to share your number and link this chat, then try again."
+        : "⚠️ Your reply was NOT sent — we couldn't identify you as an agent. Tap the button below to share your number and link this chat, then send your reply again.";
+      if (deps.telegram.sendContactRequest) {
+        try {
+          await deps.telegram.sendContactRequest(p.replyChatId, text);
+          return;
+        } catch (err) {
+          // A permanent refusal of the keyboard (e.g. not a private chat) must not lose the notice.
+          if (incidentOf(err)) throw err;
+        }
+      }
+      await deps.telegram.send(p.replyChatId, text);
       return;
     }
 

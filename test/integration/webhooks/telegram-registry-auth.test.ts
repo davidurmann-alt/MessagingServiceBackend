@@ -11,6 +11,7 @@ import { AgentsRepo } from '../../../src/db/agents.repo.js';
 import { TelegramProvider } from '../../../src/providers/telegram/provider.js';
 import { FakeGuidedBoostClient } from '../../../src/guidedboost/fake-client.js';
 import { buildApp } from '../../../src/http/app.js';
+import { SIGNUP_PROMPT } from '../../../src/usecases/handle-agent-signup.js';
 
 const SECRET = 'tg-secret';
 const BOOT = 555;      // David — configured bootstrap chat (in replyChatIds), no registry row needed
@@ -26,10 +27,14 @@ let contactReqs: { chatId: number | string; text: string }[];
 let nextMsgId: number;
 
 /** Build an app with a given bootstrap allowlist and (optionally) a substitute agents repo. */
-function makeApp(opts: { replyChatIds: string[]; agents?: AgentsRepo }): FastifyInstance {
+function makeApp(opts: { replyChatIds: string[]; agents?: AgentsRepo; failContactRequest?: boolean }): FastifyInstance {
   const provider = new TelegramProvider({ botToken: 'bt', webhookSecret: SECRET });
   provider.send = async (chatId, text) => { sent.push({ chatId, text }); return { messageId: nextMsgId++ }; };
-  provider.sendContactRequest = async (chatId, text) => { contactReqs.push({ chatId, text }); return { messageId: nextMsgId++ }; };
+  provider.sendContactRequest = async (chatId, text) => {
+    if (opts.failContactRequest) throw new Error('telegram 502');
+    contactReqs.push({ chatId, text });
+    return { messageId: nextMsgId++ };
+  };
   provider.sendRemovingKeyboard = async (chatId, text) => { sent.push({ chatId, text }); return { messageId: nextMsgId++ }; };
   return buildApp({
     logger: pino({ level: 'silent' }),
@@ -70,6 +75,10 @@ const post = (app: FastifyInstance, message: Record<string, unknown>, chatId: nu
     headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': SECRET },
     payload: JSON.stringify({ update_id: updateId, message: { chat: { id: chatId }, date: 1, ...message } }),
   });
+
+/** A message in a one-to-one chat with the bot, as Telegram sends it (chat.type private, from.id = chat id). */
+const privatePost = (app: FastifyInstance, chatId: number, message: Record<string, unknown>, updateId = 1) =>
+  post(app, { chat: { id: chatId, type: 'private' }, from: { id: chatId }, ...message }, chatId, updateId);
 
 const rows = async (table: string) =>
   ((await h.db.execute(sql.raw(`select * from ${table}`))) as unknown as { rows: Record<string, any>[] }).rows;
@@ -268,6 +277,122 @@ describe('registry-based Telegram reply authorization', () => {
     const j = await claimJobs();
     expect(j).toHaveLength(1);
     expect(j[0].payload).toMatchObject({ conversationId: sueGuest, replyChatId: String(SUE) });
+    await app.close();
+  });
+
+  it('end-to-end (live 2026-12-23 regression): an unregistered chat is offered sign-up, links, then replies', async () => {
+    const NISHKA = 9103421297; // was only in TELEGRAM_REPLY_CHAT_IDS; never registered
+    const app = makeApp({ replyChatIds: [String(BOOT), String(NISHKA)] });
+    await app.ready();
+    const c = await seedConv('15550010');
+    await seedRelay(NISHKA, 150, c);
+    // 1) Her reply is NOT routed to the claim gate (that is what produced "ask an admin" live) —
+    //    she gets the share-number button instead.
+    const before = await privatePost(app, NISHKA, { message_id: 40, text: 'hi', reply_to_message: { message_id: 150, chat: { id: NISHKA } } }, 40);
+    expect(before.statusCode).toBe(200);
+    expect(await claimJobs()).toHaveLength(0);
+    expect(contactReqs).toEqual([{ chatId: NISHKA, text: SIGNUP_PROMPT }]);
+    // 2) She shares her OWN contact -> agent-link (existing integration, unchanged).
+    const link = await privatePost(app, NISHKA, { message_id: 41, contact: { phone_number: '+15550000001', user_id: NISHKA } }, 41);
+    expect(link.statusCode).toBe(200);
+    expect(gb.linkRequests).toEqual([{ phone: '+15550000001', chatId: String(NISHKA) }]);
+    // 3) Now registered: her reply goes through the claim gate, attributed to her chat.
+    await seedRelay(NISHKA, 151, c);
+    const after = await privatePost(app, NISHKA, { message_id: 42, text: 'now linked', reply_to_message: { message_id: 151, chat: { id: NISHKA } } }, 42);
+    expect(after.statusCode).toBe(200);
+    const j = await claimJobs();
+    expect(j).toHaveLength(1);
+    expect(j[0].payload).toMatchObject({ conversationId: c, replyChatId: String(NISHKA) });
+    await app.close();
+  });
+
+  it('ANY message (not only /start) from an unregistered private chat gets ONLY the share-number button', async () => {
+    const app = makeApp({ replyChatIds: [String(BOOT)] });
+    await app.ready();
+    await seedConv('15550011');
+    const r = await privatePost(app, OTHER, { message_id: 43, text: 'hello?' }, 43);
+    expect(r.statusCode).toBe(200);
+    expect(contactReqs).toEqual([{ chatId: OTHER, text: SIGNUP_PROMPT }]);
+    expect(sent).toHaveLength(0); // nothing else: no guest, roster or conversation data
+    expect(await claimJobs()).toHaveLength(0);
+    expect(gb.linkRequests).toEqual([]); // no agent-link until they share their own contact
+    await app.close();
+  });
+
+  it('the environment allowlist no longer authorizes: a TELEGRAM_REPLY_CHAT_IDS chat must link first', async () => {
+    const LEGACY = 640640;
+    const app = makeApp({ replyChatIds: [String(BOOT), String(LEGACY)] });
+    await app.ready();
+    const c = await seedConv('15550012');
+    await seedRelay(LEGACY, 152, c);
+    const r = await privatePost(app, LEGACY, { message_id: 44, text: 'x', reply_to_message: { message_id: 152, chat: { id: LEGACY } } }, 44);
+    expect(r.statusCode).toBe(200);
+    expect(await claimJobs()).toHaveLength(0);
+    expect(contactReqs.map((x) => x.chatId)).toEqual([LEGACY]);
+    await app.close();
+  });
+
+  it('the registry is the authority: a registered agent is never prompted to sign up', async () => {
+    await registerAgent('reg@hw.test', REG);
+    const app = makeApp({ replyChatIds: [String(BOOT)] });
+    await app.ready();
+    const r = await privatePost(app, REG, { message_id: 45, text: 'just chatting' }, 45);
+    expect(r.statusCode).toBe(200);
+    expect(contactReqs).toHaveLength(0);
+    expect(sent.map((m) => m.text)).toEqual(["Reply to a guest's message card to send a response."]);
+    await app.close();
+  });
+
+  it('a deactivated agent is not in the agent list, so it is offered sign-up (GB decides on re-link)', async () => {
+    await registerAgent('gone@hw.test', REG, { active: false });
+    const app = makeApp({ replyChatIds: [String(BOOT)] });
+    await app.ready();
+    const r = await privatePost(app, REG, { message_id: 46, text: 'hi' }, 46);
+    expect(r.statusCode).toBe(200);
+    expect(contactReqs.map((x) => x.chatId)).toEqual([REG]);
+    expect(await claimJobs()).toHaveLength(0);
+    await app.close();
+  });
+
+  it('the primary admin chat is the only environment fallback: authorized with no registry row, never prompted', async () => {
+    const app = makeApp({ replyChatIds: [String(BOOT)] });
+    await app.ready();
+    const c = await seedConv('15550013');
+    await seedRelay(BOOT, 153, c);
+    const r = await privatePost(app, BOOT, { message_id: 47, text: 'david', reply_to_message: { message_id: 153, chat: { id: BOOT } } }, 47);
+    expect(r.statusCode).toBe(200);
+    expect(contactReqs).toHaveLength(0);
+    expect(await claimJobs()).toHaveLength(1);
+    await app.close();
+  });
+
+  it('a group chat is never shown the contact keyboard (Telegram only allows it in private chats)', async () => {
+    const GROUP = -100777;
+    const app = makeApp({ replyChatIds: [String(BOOT)] });
+    await app.ready();
+    const r = await post(app, { message_id: 48, text: 'hi all', chat: { id: GROUP, type: 'group' }, from: { id: 42 } }, GROUP, 48);
+    expect(r.statusCode).toBe(200);
+    expect(contactReqs).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+    await app.close();
+  });
+
+  it('a registry outage neither authorizes nor prompts a non-primary chat', async () => {
+    const throwing = { findByChatId: async () => { throw new Error('registry/db unavailable'); } } as unknown as AgentsRepo;
+    const app = makeApp({ replyChatIds: [String(BOOT)], agents: throwing });
+    await app.ready();
+    const r = await privatePost(app, REG, { message_id: 49, text: 'hi' }, 49);
+    expect(r.statusCode).toBe(200);
+    expect(contactReqs).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+    await app.close();
+  });
+
+  it('a failed sign-up prompt is acknowledged (200) so Telegram does not redeliver in a loop', async () => {
+    const app = makeApp({ replyChatIds: [String(BOOT)], failContactRequest: true });
+    await app.ready();
+    const r = await privatePost(app, OTHER, { message_id: 50, text: 'hi' }, 50);
+    expect(r.statusCode).toBe(200);
     await app.close();
   });
 

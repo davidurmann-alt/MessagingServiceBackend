@@ -6,6 +6,11 @@ describe('parseTelegramUpdate', () => {
     expect(parseTelegramUpdate({ update_id: 1, message: { message_id: 5, chat: { id: 42 }, text: 'hi', from: { id: 7, first_name: 'Ann' } } }))
       .toEqual({ chatId: 42, messageId: 5, text: 'hi', fromId: 7, fromFirstName: 'Ann' });
   });
+  it('extracts chat.type (private vs group) for the sign-up keyboard decision', () => {
+    expect(parseTelegramUpdate({ update_id: 1, message: { message_id: 5, chat: { id: 42, type: 'private' } } })?.chatType).toBe('private');
+    expect(parseTelegramUpdate({ update_id: 1, message: { message_id: 5, chat: { id: -9, type: 'group' } } })?.chatType).toBe('group');
+    expect(parseTelegramUpdate({ update_id: 1, message: { message_id: 5, chat: { id: 42 } } })).not.toHaveProperty('chatType');
+  });
   it('extracts reply_to_message', () => {
     const r = parseTelegramUpdate({ update_id: 1, message: { message_id: 6, chat: { id: 42 }, text: 'x', reply_to_message: { message_id: 3 } } });
     expect(r?.replyToMessageId).toBe(3);

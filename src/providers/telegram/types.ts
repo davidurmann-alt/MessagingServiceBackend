@@ -7,6 +7,8 @@ export type TelegramContactShare = {
 
 export type TelegramInbound = {
   chatId: number;
+  /** Telegram chat.type: 'private' | 'group' | 'supergroup' | 'channel' (absent on minimal payloads). */
+  chatType?: string;
   messageId: number;
   text?: string;
   replyToMessageId?: number;

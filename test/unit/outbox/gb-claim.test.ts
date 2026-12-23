@@ -169,4 +169,51 @@ describe('makeGbClaim', () => {
     expect(anon.enqueue).not.toHaveBeenCalled();
     expect(anon.send.mock.calls[0]![1]).toMatch(/NOT sent.*couldn't identify you/i);
   });
+
+  // Live 2026-12-23: an unidentified agent was told to "ask an admin to link your chat". messaging.md
+  // has agents link themselves: offer the share-number button (sign-up -> agent-link) instead.
+  it('offers the sign-up button (not "ask an admin") when the agent cannot be identified', async () => {
+    const sendContactRequest = vi.fn(async (_c: number | string, _t: string) => ({ messageId: 2 }));
+    const anon = deps({ agents: { findByChatId: vi.fn(async () => undefined) }, agentChatId: '999' });
+    anon.d.telegram = { send: anon.send, sendContactRequest };
+    await makeGbClaim(anon.d)(job());
+    expect(anon.claimGuest).not.toHaveBeenCalled();
+    expect(anon.enqueue).not.toHaveBeenCalled();
+    expect(anon.send).not.toHaveBeenCalled();
+    expect(sendContactRequest).toHaveBeenCalledTimes(1);
+    const [chat, text] = sendContactRequest.mock.calls[0]!;
+    expect(chat).toBe('555');
+    expect(text).toMatch(/NOT sent/);
+    expect(text).toMatch(/share your number/i);
+    expect(text).not.toMatch(/ask an admin/i);
+  });
+
+  it('takeover by an unidentified agent also offers the sign-up button', async () => {
+    const sendContactRequest = vi.fn(async (_c: number | string, _t: string) => ({ messageId: 2 }));
+    const anon = deps({ agents: { findByChatId: vi.fn(async () => undefined) }, agentChatId: '999' });
+    anon.d.telegram = { send: anon.send, sendContactRequest };
+    await makeGbClaim(anon.d)({ payload: { ...payload, mode: 'take', reason: 'mine' }, attempts: 0 } as unknown as OutboxJob);
+    expect(anon.claimGuest).not.toHaveBeenCalled();
+    expect(sendContactRequest.mock.calls[0]![1]).toMatch(/Takeover not completed/);
+    expect(sendContactRequest.mock.calls[0]![1]).not.toMatch(/ask an admin/i);
+  });
+
+  it('falls back to a plain notice if the keyboard is refused (e.g. not a private chat)', async () => {
+    const sendContactRequest = vi.fn(async () => { throw new Error('400 Bad Request: keyboard not allowed'); });
+    const anon = deps({ agents: { findByChatId: vi.fn(async () => undefined) }, agentChatId: '999' });
+    anon.d.telegram = { send: anon.send, sendContactRequest };
+    await makeGbClaim(anon.d)(job());
+    expect(anon.send).toHaveBeenCalledTimes(1);
+    expect(anon.send.mock.calls[0]![1]).toMatch(/NOT sent/);
+    expect(anon.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('a Telegram incident while offering sign-up propagates (pauses), never silently drops the notice', async () => {
+    const incident = Object.assign(new Error('401'), { incident: 'telegram_auth' });
+    const sendContactRequest = vi.fn(async () => { throw incident; });
+    const anon = deps({ agents: { findByChatId: vi.fn(async () => undefined) }, agentChatId: '999' });
+    anon.d.telegram = { send: anon.send, sendContactRequest };
+    await expect(makeGbClaim(anon.d)(job())).rejects.toBe(incident);
+    expect(anon.send).not.toHaveBeenCalled();
+  });
 });

@@ -21,6 +21,25 @@ export interface AgentSignupDeps {
 
 const SIGNUP_COMMAND = /^\/(start|signup|link)\b/i;
 
+/** The sign-up prompt (messaging.md "Connecting an agent", step 1): the bot answers with this button only. */
+export const SIGNUP_PROMPT =
+  '👋 To receive guest messages, share the phone number registered for you in Guided Boost. Tap the button below.';
+
+/** Send the one-time "share my number" keyboard. The only thing an unregistered chat is ever shown. */
+export function sendSignupPrompt(telegram: Pick<SignupTelegram, 'sendContactRequest'>, chatId: number | string, text = SIGNUP_PROMPT) {
+  return telegram.sendContactRequest(chatId, text);
+}
+
+/**
+ * True for a one-to-one chat with the bot. Telegram only shows a request_contact keyboard in private
+ * chats (a group answers 400), and only there can contact.user_id === from.id vouch for the number.
+ * Older updates without chat.type fall back to Telegram's invariant that a private chat id IS the user id.
+ */
+export function isPrivateChat(inbound: TelegramInbound): boolean {
+  if (inbound.chatType !== undefined) return inbound.chatType === 'private';
+  return inbound.fromId !== undefined && inbound.fromId === inbound.chatId;
+}
+
 /** True when this update is part of the sign-up flow (a contact share, or a /start|/signup|/link command). */
 export function isSignupTrigger(inbound: TelegramInbound): boolean {
   if (inbound.contact) return true;
@@ -99,9 +118,6 @@ export async function handleAgentSignup(deps: AgentSignupDeps, inbound: Telegram
   }
 
   // A sign-up command: prompt for the contact share.
-  await deps.telegram.sendContactRequest(
-    chatId,
-    '👋 To receive guest messages, share the phone number registered for you in Guided Boost. Tap the button below.',
-  );
+  await sendSignupPrompt(deps.telegram, chatId);
   return true;
 }

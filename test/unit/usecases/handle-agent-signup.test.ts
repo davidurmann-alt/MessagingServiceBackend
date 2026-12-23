@@ -1,5 +1,12 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { handleAgentSignup, isSignupTrigger, type AgentSignupDeps } from '../../../src/usecases/handle-agent-signup.js';
+import {
+  handleAgentSignup,
+  isPrivateChat,
+  isSignupTrigger,
+  sendSignupPrompt,
+  SIGNUP_PROMPT,
+  type AgentSignupDeps,
+} from '../../../src/usecases/handle-agent-signup.js';
 import type { TelegramInbound } from '../../../src/providers/telegram/types.js';
 import type { AgentLinkRequest, AgentLinkResult } from '../../../src/guidedboost/client.js';
 
@@ -25,6 +32,28 @@ function makeGb(result: AgentLinkResult | Error) {
 const contactMsg = (over: Partial<TelegramInbound> = {}): TelegramInbound => ({
   chatId: 555, messageId: 10, fromId: 777,
   contact: { phoneNumber: '+15550001111', userId: 777 }, ...over,
+});
+
+describe('isPrivateChat', () => {
+  it('trusts chat.type when Telegram sends it', () => {
+    expect(isPrivateChat({ chatId: 7, messageId: 1, chatType: 'private', fromId: 7 })).toBe(true);
+    expect(isPrivateChat({ chatId: -100, messageId: 1, chatType: 'supergroup', fromId: 7 })).toBe(false);
+    expect(isPrivateChat({ chatId: 7, messageId: 1, chatType: 'group', fromId: 7 })).toBe(false);
+  });
+  it('without chat.type, a private chat is one whose id IS the sender id', () => {
+    expect(isPrivateChat({ chatId: 7, messageId: 1, fromId: 7 })).toBe(true);
+    expect(isPrivateChat({ chatId: 8, messageId: 1, fromId: 7 })).toBe(false);
+    expect(isPrivateChat({ chatId: 7, messageId: 1 })).toBe(false); // no sender: never prompt
+  });
+});
+
+describe('sendSignupPrompt', () => {
+  it('sends ONLY the share-number keyboard with the standard prompt', async () => {
+    const tg = makeTelegram();
+    await sendSignupPrompt(tg, 555);
+    expect(tg.sendContactRequest).toHaveBeenCalledWith(555, SIGNUP_PROMPT);
+    expect(tg.sendRemovingKeyboard).not.toHaveBeenCalled();
+  });
 });
 
 describe('isSignupTrigger', () => {

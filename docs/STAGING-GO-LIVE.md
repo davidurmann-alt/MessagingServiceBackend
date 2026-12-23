@@ -91,7 +91,7 @@ Every variable not marked *required* has a default; **no new variable must be se
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` | — | The Telegram route mounts only when the secret is set. |
 | `TELEGRAM_AGENT_CHAT_ID` | — | Primary agent chat. Also where operator **alerts** go. |
 | `TELEGRAM_AGENT_CHAT_IDS` | — | Extra chats that, with `TELEGRAM_AGENT_CHAT_ID`, form the **admin fallback** set (§5). |
-| `TELEGRAM_REPLY_CHAT_IDS` | — | Extra chats allowed past the webhook gate. **Their replies are sent only if the chat maps to an identifiable agent** (an active registry agent or the primary); otherwise the reply is refused (contract: relay only on a won claim). Use signed-up agents instead (§4). |
+| `TELEGRAM_REPLY_CHAT_IDS` | — | **Deprecated; leave unset.** No longer authorizes anyone (boot warning if set). Agents link via sign-up (§4); only the primary admin chat is authorized by the environment. |
 
 **Admin**
 
@@ -186,7 +186,8 @@ Primary chat id: after the primary agent messages the bot,
 | Forged contact | Share a forwarded/typed contact | Refused; GB never called |
 | Not on roster | Own number GB doesn't approve | `❌ not on the roster`; nothing else |
 | No reply target | Write without replying to a card | Only: "Reply to a guest's message card to send a response." — no guest data |
-| Revocation | Disable an agent in GB; wait ≤ `AGENT_SYNC_INTERVAL_MS` | That chat can no longer drive commands (unless it is in the `TELEGRAM_AGENT_CHAT_ID`/`TELEGRAM_REPLY_CHAT_IDS` bootstrap allowlist); a removed admin loses `/unassigned` `/awaiting` |
+| Any message, unregistered chat | Write anything (not only `/start`) from a private chat that isn't an agent | Only the "share my number" button; no guest or roster data |
+| Revocation | Disable an agent in GB; wait ≤ `AGENT_SYNC_INTERVAL_MS` | That chat can no longer drive commands (unless it is the primary admin chat, `TELEGRAM_AGENT_CHAT_ID`) and is offered sign-up again; a removed admin loses `/unassigned` `/awaiting` |
 
 ---
 
@@ -330,7 +331,7 @@ A reply reaches the guest **only after a won claim** (contract: "relay only on 2
 |---|---|---|
 | Claim | Reply to an unassigned card | Claimed, forwarded from the business number |
 | Lost race | Two agents reply at once | One sends; the other: "🔒 (owner's name) has this guest — your reply was not sent" |
-| Unidentified chat | Reply from a `TELEGRAM_REPLY_CHAT_IDS` chat that isn't an agent | Not sent; told "couldn't identify you" |
+| Unidentified chat | Reply from a chat that isn't a registered agent | Not sent; offered the "share my number" button to link |
 | GB down during reply | Reply while GB is unreachable | Waits; after `CLAIM_MAX_AGE_MS` told "NOT sent — please send it again" (no late send) |
 | Takeover | `/take <reason>` | Ownership moves; previous owner notified by GB; no text forwarded |
 | Release | `/release <note>` (note ≥ 3 chars) | GB `ask` → answer → `released:true`; confirmation + one handover per recipient, each a durable job |

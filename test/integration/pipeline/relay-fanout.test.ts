@@ -53,6 +53,22 @@ describe('relay fan-out to multiple recipients', () => {
     expect(s.gb.relayLog.filter((r) => r.direction === 'to_agent' && r.kind === 'card')).toHaveLength(2);
   });
 
+  // Regression (live 2026-12-23): the transcript line carried our internal conversations.id and GB
+  // rejected it (400 "conversation_id must be the one identify returned").
+  it('logs cards with the GB conversation id identify returned, never the internal id', async () => {
+    s.gb.relayLog.length = 0;
+    await enqueue();
+    await s.drain(5);
+    const [convo] = await s.q('select id, gb_conversation_id from conversations');
+    expect(convo!.gb_conversation_id).toBeTruthy();
+    const cardLogs = s.gb.relayLog.filter((r) => r.direction === 'to_agent' && r.kind === 'card');
+    expect(cardLogs.length).toBeGreaterThan(0);
+    for (const r of cardLogs) {
+      expect(r.conversationId).toBe(convo!.gb_conversation_id);
+      expect(r.conversationId).not.toBe(convo!.id);
+    }
+  });
+
   it("enriches every recipient's card", async () => {
     await enqueue();
     await s.drain(5);

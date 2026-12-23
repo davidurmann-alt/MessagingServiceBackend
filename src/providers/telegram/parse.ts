@@ -8,6 +8,7 @@ export function parseTelegramUpdate(body: unknown): TelegramInbound | null {
   const m = body.message;
   if (!isNum(m.message_id) || !isObj(m.chat) || !isNum(m.chat.id)) return null;
   const out: TelegramInbound = { chatId: m.chat.id, messageId: m.message_id };
+  if (typeof m.chat.type === 'string') out.chatType = m.chat.type;
   if (typeof m.text === 'string') out.text = m.text;
   if (isObj(m.reply_to_message) && isNum(m.reply_to_message.message_id)) out.replyToMessageId = m.reply_to_message.message_id;
   if (isObj(m.from)) {
