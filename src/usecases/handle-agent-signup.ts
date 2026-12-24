@@ -1,6 +1,8 @@
 import type { AgentsRepo } from '../db/agents.repo.js';
 import type { GuidedBoostClient } from '../guidedboost/client.js';
 import type { TelegramInbound } from '../providers/telegram/types.js';
+import type { OutboxRepo } from '../outbox/repo.js';
+import { enqueueRelayLog } from '../outbox/handlers/gb-relay-log.js';
 
 /** Minimal logger surface (pino and Fastify's base logger both satisfy this). */
 type WarnLogger = { warn: (obj: Record<string, unknown>, msg?: string) => void };
@@ -16,6 +18,8 @@ export interface AgentSignupDeps {
   gb: Pick<GuidedBoostClient, 'linkAgent'>;
   /** Optional local registry cache. On a successful link the agent's chat mapping is upserted here. */
   agents?: AgentsRepo;
+  /** Records the linking exchange in GB's relay log once the chat belongs to an agent. */
+  outbox?: Pick<OutboxRepo, 'enqueue'>;
   logger?: WarnLogger;
 }
 
@@ -102,10 +106,14 @@ export async function handleAgentSignup(deps: AgentSignupDeps, inbound: Telegram
         }
       }
       const who = linked.agent?.name ? ` ${linked.agent.name}` : '';
-      await deps.telegram.sendRemovingKeyboard(
-        chatId,
-        `✅ You're linked${who}. Guest messages for your brands will arrive here.`,
-      );
+      const confirmation = `✅ You're linked${who}. Guest messages for your brands will arrive here.`;
+      const sent = await deps.telegram.sendRemovingKeyboard(chatId, confirmation);
+      // The chat now belongs to an agent, so GB keeps these lines (before linking it would drop them:
+      // "a chat that belongs to no agent answers recorded:false"). The number itself is never logged.
+      const onError = (err: unknown) =>
+        deps.logger?.warn({ event: 'relay_log_enqueue_failed', chatId, err: (err as Error).message }, 'relay log not queued (record only)');
+      await enqueueRelayLog(deps.outbox, { chatId, direction: 'from_agent', messageId: inbound.messageId, kind: 'signup', text: '📱 Shared their phone number' }, { onError });
+      await enqueueRelayLog(deps.outbox, { chatId, direction: 'to_agent', messageId: sent.messageId, kind: 'signup', text: confirmation }, { onError });
       return true;
     }
 

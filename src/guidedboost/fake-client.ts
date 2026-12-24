@@ -28,6 +28,7 @@ import type {
   RecordResult,
   RelayMessageRequest,
   RelayMessageResult,
+  Routing,
   ReleaseRequest,
   ReleaseResult,
   StatusUpdateRequest,
@@ -57,6 +58,13 @@ export class FakeGuidedBoostClient implements GuidedBoostClient {
   private readonly linkEmailOwners = new Map<string, { name: string; email: string }>();
   private releaseAskAgents: { agentEmail: string; name: string }[] = [];
   private msgSeq = 0;
+  /**
+   * Tests: shape identify's routing for a conversation (e.g. brand_agents recipients, unanswered,
+   * travelling_now). Merged over the deterministic default.
+   */
+  routingFor?: (ctx: { gbConversationId: string; owner: { name: string; email: string } | null }) => Partial<Routing> | undefined;
+  /** Tests: extra identify fields (guest first name, lead crm_url). */
+  identifyExtras?: { guestFirstName?: string; crmUrl?: string };
 
   constructor(
     private readonly agentSettings: AgentSettings = { telegramChatId: undefined },
@@ -79,14 +87,18 @@ export class FakeGuidedBoostClient implements GuidedBoostClient {
     const owner = this.owners.get(found.gbConversationId) ?? null;
     // Deterministic routing: an owned conversation routes to its owner; otherwise to brand_agents
     // (empty here unless a test configures recipients). Mirrors GB's identify.routing shape.
-    const routing = owner
+    const base: Routing = owner
       ? { to: 'owner' as const, recipients: [{ agentEmail: owner.email, name: owner.name }], unanswered: null, urgent: { recipients: [] }, travellingNow: false }
       : { to: 'brand_agents' as const, recipients: [], unanswered: null, urgent: { recipients: [] }, travellingNow: false };
+    const routing: Routing = { ...base, ...(this.routingFor?.({ gbConversationId: found.gbConversationId, owner }) ?? {}) };
+    const extras = this.identifyExtras;
     return {
       ...found,
       owner,
       routing,
       ...(owner ? { leadOwner: owner.name } : {}),
+      ...(extras?.guestFirstName ? { guestFirstName: extras.guestFirstName, guest: { firstName: extras.guestFirstName } } : {}),
+      ...(extras?.crmUrl ? { lead: { leadId: found.gbLeadId, crmUrl: extras.crmUrl } } : {}),
     };
   }
 
@@ -129,6 +141,13 @@ export class FakeGuidedBoostClient implements GuidedBoostClient {
   }
 
   async recordRelayMessage(req: RelayMessageRequest): Promise<RelayMessageResult> {
+    // Mirrors GB: conversation_id, when sent, must be the id identify returned (live 2026-12-23: GB
+    // answered 400 to our internal conversation id).
+    if (req.conversationId && ![...this.people.values()].some((p) => p.gbConversationId === req.conversationId)) {
+      throw new GuidedBoostHttpError(400, 'conversation_id must be the one identify returned', false, {
+        error: 'conversation_id must be the one identify returned',
+      });
+    }
     const key = `${req.chatId}:${req.providerMessageId}`;
     const created = !this.relaySeen.has(key);
     if (created) {

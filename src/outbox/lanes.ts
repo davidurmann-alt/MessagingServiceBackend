@@ -11,6 +11,7 @@ export const DELIVERY_TYPES: readonly OutboxType[] = [
   'relay_to_telegram',
   'telegram_enrich',
   'telegram_notify',
+  'unanswered_check',
   'wa_send_outbound',
 ];
 

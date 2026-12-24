@@ -55,6 +55,36 @@ export class ConversationsRepo {
       .where(eq(conversations.id, id));
   }
 
+  /**
+   * Persist an identify result in ONE statement: GB refs AND routing together. relay_to_telegram reads
+   * gb_conversation_id as "identify is done", so writing them separately left a window in which a card
+   * saw identify as finished but no routing yet, and fell back to the admin chats.
+   */
+  async applyIdentify(
+    id: string,
+    refs: { gbPersonId: string; gbConversationId: string; latestGbLeadId: string },
+    r: {
+      ownerEmail: string | null;
+      ownerName: string | null;
+      assignmentState: 'assigned' | 'unassigned' | null;
+      routingTo: string | null;
+      routingRecipients: { agentEmail: string; name: string }[] | null;
+    },
+  ): Promise<void> {
+    await this.db
+      .update(conversations)
+      .set({
+        ...refs,
+        ownerEmail: r.ownerEmail,
+        ownerName: r.ownerName,
+        assignmentState: r.assignmentState,
+        routingTo: r.routingTo,
+        routingRecipients: r.routingRecipients,
+        updatedAt: new Date(),
+      })
+      .where(eq(conversations.id, id));
+  }
+
   /** Persist owner-based routing from a GB identify. Ownership is sticky across messages. */
   async setRouting(
     id: string,

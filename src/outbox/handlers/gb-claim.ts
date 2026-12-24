@@ -6,6 +6,9 @@ import type { TelegramSender } from './relay-to-telegram.js';
 import { resolveReplyingAgentEmail, type AgentEmailResolverDeps } from './resolve-agent-email.js';
 import type { SignupTelegram } from '../../usecases/handle-agent-signup.js';
 import { DeferJobError, incidentOf } from '../errors.js';
+import { withRelayLog } from './gb-relay-log.js';
+import { enqueueNotices } from './telegram-notify.js';
+import type { TelegramRelaysRepo } from '../../db/telegram-relays.repo.js';
 
 export interface GbClaimDeps extends AgentEmailResolverDeps {
   conversations: ConversationsRepo;
@@ -16,6 +19,11 @@ export interface GbClaimDeps extends AgentEmailResolverDeps {
    * sign-up button (messaging.md "Connecting an agent"); without it the notice is sent as plain text.
    */
   telegram: TelegramSender & Partial<Pick<SignupTelegram, 'sendContactRequest'>>;
+  /**
+   * Who else holds this guest's card. On a won claim they are told the guest is taken
+   * (messaging.md "When one agent claims, tell the others that the guest is taken").
+   */
+  relays?: Pick<TelegramRelaysRepo, 'chatsWithCard'>;
   /**
    * How long a reply may wait for Guided Boost (identify still pending, GB unavailable) before we stop
    * and tell the agent it was NOT sent. A reply delivered hours late is worse than an honest "resend".
@@ -61,9 +69,11 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
   return async (job) => {
     const p = job.payload as GbClaimPayload;
     const isTakeover = p.mode === 'take';
+    // Every line this handler sends the agent is also recorded in GB's relay log (record, not gate).
+    const telegram = withRelayLog(deps.telegram, deps.outbox, { kind: 'claim', conversationId: p.conversationId });
     const tooOld = () => !!job.createdAt && now().getTime() - new Date(job.createdAt).getTime() > maxAge;
     const notSent = (why: string) =>
-      deps.telegram.send(
+      telegram.send(
         p.replyChatId,
         isTakeover ? `⚠️ Takeover not completed — ${why}` : `⚠️ Your reply was NOT sent — ${why} Please send it again.`,
       );
@@ -109,16 +119,16 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
       const text = isTakeover
         ? "⚠️ Takeover not completed — we couldn't identify you as an agent. Tap the button below to share your number and link this chat, then try again."
         : "⚠️ Your reply was NOT sent — we couldn't identify you as an agent. Tap the button below to share your number and link this chat, then send your reply again.";
-      if (deps.telegram.sendContactRequest) {
+      if (telegram.sendContactRequest) {
         try {
-          await deps.telegram.sendContactRequest(p.replyChatId, text);
+          await telegram.sendContactRequest(p.replyChatId, text);
           return;
         } catch (err) {
           // A permanent refusal of the keyboard (e.g. not a private chat) must not lose the notice.
           if (incidentOf(err)) throw err;
         }
       }
-      await deps.telegram.send(p.replyChatId, text);
+      await telegram.send(p.replyChatId, text);
       return;
     }
 
@@ -134,7 +144,7 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
     } catch (err) {
       const status = (err as { status?: number } | null)?.status;
       if (incidentOf(err) === undefined && status === 403) {
-        await deps.telegram.send(
+        await telegram.send(
           p.replyChatId,
           "⚠️ You're not set up to reply to this guest. Ask an admin to add you to the brand.",
         );
@@ -172,10 +182,24 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
           routingRecipients: [{ agentEmail: claim.owner.email, name: claim.owner.name }],
         });
       }
+      // Tell everyone else who holds this guest's card that it is taken (a fresh claim or takeover only;
+      // `already` changed nothing). Durable per-recipient notices; keyed on the job, so a retry of this
+      // job never tells anyone twice.
+      if (!claim.already && deps.relays) {
+        const others = (await deps.relays.chatsWithCard(p.conversationId)).filter((c) => String(c) !== String(p.replyChatId));
+        if (others.length > 0) {
+          const who = claim.owner?.name ?? claim.owner?.email ?? 'Another agent';
+          await enqueueNotices(
+            deps.outbox,
+            others.map((chatId) => ({ chatId, text: `✅ ${who} has this guest now — no need to reply.` })),
+            { purpose: 'claim_taken', keyPrefix: `claim:${job.id}:taken`, conversationId: p.conversationId, logKind: 'claim' },
+          );
+        }
+      }
       if (isTakeover) {
         // A takeover is a command, not a message: confirm to the agent, never forward "/take ..." text.
         const from = claim.takenFrom;
-        await deps.telegram.send(
+        await telegram.send(
           p.replyChatId,
           `✅ You now have this guest${from ? ` (taken from ${from}, who was notified)` : ''}. Reply to their card to message them.`,
         );
@@ -187,7 +211,7 @@ export function makeGbClaim(deps: GbClaimDeps): OutboxHandler {
 
     // Lost (409): another agent owns the guest. Do NOT forward; tell the replying agent who holds it.
     const who = claim.owner?.name ?? claim.owner?.email ?? 'another agent';
-    await deps.telegram.send(
+    await telegram.send(
       p.replyChatId,
       isTakeover
         ? `🔒 ${who} has this guest and it could not be taken. ${claim.why === 'call' ? 'A booked call must be moved first.' : 'Ask an admin.'}`

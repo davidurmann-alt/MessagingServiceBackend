@@ -329,12 +329,15 @@ A reply reaches the guest **only after a won claim** (contract: "relay only on 2
 
 | Test | Do | Expected |
 |---|---|---|
-| Claim | Reply to an unassigned card | Claimed, forwarded from the business number |
+| Claim | Reply to an unassigned card | Claimed, forwarded from the business number; every other agent who got the card: "✅ (owner) has this guest now — no need to reply" |
 | Lost race | Two agents reply at once | One sends; the other: "🔒 (owner's name) has this guest — your reply was not sent" |
 | Unidentified chat | Reply from a chat that isn't a registered agent | Not sent; offered the "share my number" button to link |
 | GB down during reply | Reply while GB is unreachable | Waits; after `CLAIM_MAX_AGE_MS` told "NOT sent — please send it again" (no late send) |
 | Takeover | `/take <reason>` | Ownership moves; previous owner notified by GB; no text forwarded |
-| Release | `/release <note>` (note ≥ 3 chars) | GB `ask` → answer → `released:true`; confirmation + one handover per recipient, each a durable job |
+| Release | `/release <note>` (note ≥ 3 chars) | GB `ask` → answer → `released:true`; confirmation + one handover per recipient, each a durable job. A recipient claims the guest by **replying to the handover** |
+| Unanswered (cases 4–5) | Leave a booked/live guest's message unanswered past `routing.unanswered.after_minutes` | The `tell` people (David, Pablo) get ONE "⏰ … is unanswered" line with first name, owner and CRM link; none if the owner replied |
+| Travelling guest | Message from a guest GB marks `travelling_now` | Card goes at once to `routing.urgent.recipients` (owner, David, Pablo) as well; never to every agent |
+| Relay log | Any of the above | Every bot↔agent line (cards, replies, claim/release notices, questions, commands, alerts, sign-up) appears on the CRM relay page under GB's conversation id |
 | Release guards | Note < 3 chars; release by a non-owner | Prompt for a note; GB 409 → "not the owner" |
 | Blocked handover | New owner has blocked the bot | Release stands; that handover dead-letters (visible in `/admin/outbox`, alerted) |
 

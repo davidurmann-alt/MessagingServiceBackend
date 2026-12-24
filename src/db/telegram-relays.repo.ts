@@ -23,6 +23,15 @@ export class TelegramRelaysRepo {
       .onConflictDoNothing();
   }
 
+  /** Distinct chats that hold a card (kind 'relay') for this conversation — who to tell when it is claimed. */
+  async chatsWithCard(conversationId: string): Promise<string[]> {
+    const rows = await this.db
+      .selectDistinct({ chatId: telegramRelays.telegramChatId })
+      .from(telegramRelays)
+      .where(and(eq(telegramRelays.conversationId, conversationId), eq(telegramRelays.kind, 'relay')));
+    return rows.map((r) => r.chatId);
+  }
+
   async findBySource(sourceMessageId: string, kind = 'relay'): Promise<TelegramRelay | undefined> {
     const [row] = await this.db
       .select()

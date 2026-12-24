@@ -77,7 +77,8 @@ export function makeGbLinkEmail(deps: GbLinkEmailDeps): OutboxHandler {
       await enqueueNotices(
         deps.outbox,
         chats.map((chatId) => ({ chatId, text: `📩 Guest linked to you by email — ${convo.waPhone}\n#conv:${p.conversationId}` })),
-        { purpose: 'link_email', keyPrefix: `linkemail:${job.id}` },
+        // Replyable: the owner answers the guest by replying to this line, like a card.
+        { purpose: 'link_email', keyPrefix: `linkemail:${job.id}`, conversationId: p.conversationId, replyable: true, logKind: 'notice' },
         exec,
       );
     });

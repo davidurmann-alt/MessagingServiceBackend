@@ -6,6 +6,12 @@ import { DeferJobError } from '../../../src/outbox/errors.js';
 
 const payload: GbClaimPayload = { conversationId: 'conv-1', text: 'hi guest', replyChatId: '555', telegramMessageId: '42' };
 const job = (over: Partial<OutboxJob> = {}): OutboxJob => ({ payload, attempts: 0, ...over } as unknown as OutboxJob);
+/** Jobs enqueued OTHER than relay-log records (a record never forwards or changes anything). */
+const work = (enqueue: { mock: { calls: unknown[][] } }) =>
+  enqueue.mock.calls.map((c) => (c[0] as { type: string }).type).filter((t) => t !== 'gb_relay_log');
+/** Relay-log lines enqueued, as their payloads. */
+const relayLines = (enqueue: { mock: { calls: unknown[][] } }) =>
+  enqueue.mock.calls.map((c) => c[0] as { type: string; payload: Record<string, unknown> }).filter((j) => j.type === 'gb_relay_log').map((j) => j.payload);
 
 function deps(over: Record<string, unknown> = {}) {
   const enqueue = vi.fn(async () => ({ id: 'x', inserted: true }));
@@ -48,7 +54,7 @@ describe('makeGbClaim', () => {
   it('on a lost claim (409): does NOT forward, tells the agent who owns it', async () => {
     x.claimGuest.mockResolvedValue({ claimed: false, why: 'owned', owner: { name: 'Latisha', email: 'latisha@hw.test' } });
     await makeGbClaim(x.d)(job());
-    expect(x.enqueue).not.toHaveBeenCalled();
+    expect(work(x.enqueue)).toEqual([]);
     expect(x.send).toHaveBeenCalledOnce();
     expect(x.send.mock.calls[0]![1]).toMatch(/Latisha/);
   });
@@ -56,14 +62,14 @@ describe('makeGbClaim', () => {
   it('on 403: does NOT forward, tells the agent they are not set up', async () => {
     x.claimGuest.mockRejectedValue(new GuidedBoostHttpError(403, 'forbidden', false));
     await makeGbClaim(x.d)(job());
-    expect(x.enqueue).not.toHaveBeenCalled();
+    expect(work(x.enqueue)).toEqual([]);
     expect(x.send.mock.calls[0]![1]).toMatch(/not set up/i);
   });
 
   it('on 5xx: rethrows so the outbox retries (reply never dropped)', async () => {
     x.claimGuest.mockRejectedValue(new GuidedBoostHttpError(503, 'boom', true));
     await expect(makeGbClaim(x.d)(job())).rejects.toBeInstanceOf(GuidedBoostHttpError);
-    expect(x.enqueue).not.toHaveBeenCalled();
+    expect(work(x.enqueue)).toEqual([]);
     expect(x.send).not.toHaveBeenCalled();
   });
 
@@ -80,12 +86,12 @@ describe('makeGbClaim', () => {
     const pending = { ...job({ attempts: 7 }), createdAt: t0 } as OutboxJob; // even many attempts: still waits
     const err = await makeGbClaim(early.d)(pending).catch((e) => e);
     expect(err).toBeInstanceOf(DeferJobError);
-    expect(early.enqueue).not.toHaveBeenCalled();
+    expect(work(early.enqueue)).toEqual([]);
     expect(early.claimGuest).not.toHaveBeenCalled();
     // Past the maximum age: give up honestly — no send, the agent is told it was NOT sent.
     now = new Date(t0.getTime() + 600_001);
     await makeGbClaim(early.d)(pending);
-    expect(early.enqueue).not.toHaveBeenCalled();
+    expect(work(early.enqueue)).toEqual([]);
     expect(early.send.mock.calls[0]![1]).toMatch(/NOT sent/);
   });
 
@@ -93,7 +99,7 @@ describe('makeGbClaim', () => {
     x.claimGuest.mockRejectedValue(new GuidedBoostHttpError(404, 'no lead for this conversation: call identify first', false));
     const err = await makeGbClaim(x.d)(job()).catch((e) => e);
     expect(err).toBeInstanceOf(DeferJobError);
-    expect(x.enqueue).not.toHaveBeenCalled();
+    expect(work(x.enqueue)).toEqual([]);
   });
 
   it('a GB outage older than maxAge stops retrying and tells the agent (no stale reply hours later)', async () => {
@@ -101,7 +107,7 @@ describe('makeGbClaim', () => {
     const old = deps({ maxAgeMs: 60_000, now: () => new Date(t0.getTime() + 60_001) });
     old.claimGuest.mockRejectedValue(new GuidedBoostHttpError(503, 'down', true, undefined, 'guided_boost_unavailable'));
     await makeGbClaim(old.d)({ ...job(), createdAt: t0 } as OutboxJob);
-    expect(old.enqueue).not.toHaveBeenCalled();
+    expect(work(old.enqueue)).toEqual([]);
     expect(old.send.mock.calls[0]![1]).toMatch(/NOT sent/);
   });
 
@@ -125,7 +131,7 @@ describe('makeGbClaim', () => {
     const takeJob = { payload: { ...payload, text: '/take mine from October', mode: 'take', reason: 'mine from October' }, attempts: 0 } as unknown as OutboxJob;
     await makeGbClaim(x.d)(takeJob);
     expect(x.claimGuest).toHaveBeenCalledWith(expect.objectContaining({ reason: 'mine from October' }));
-    expect(x.enqueue).not.toHaveBeenCalled(); // a takeover is a command, not a forwarded message
+    expect(work(x.enqueue)).toEqual([]); // a takeover is a command, not a forwarded message
     expect(x.send.mock.calls[0]![1]).toMatch(/you now have this guest/i);
     expect(x.send.mock.calls[0]![1]).toMatch(/taken from Rafael, who was notified/);
     // ownership persistence unchanged by the taken_from fix
@@ -138,7 +144,7 @@ describe('makeGbClaim', () => {
     await makeGbClaim(x.d)(takeJob);
     expect(x.send.mock.calls[0]![1]).toMatch(/you now have this guest/i);
     expect(x.send.mock.calls[0]![1]).not.toMatch(/taken from/);
-    expect(x.enqueue).not.toHaveBeenCalled();
+    expect(work(x.enqueue)).toEqual([]);
   });
 
   it('takeover with an empty reason still forces a reason to GB', async () => {
@@ -157,7 +163,7 @@ describe('makeGbClaim', () => {
     const err = await makeGbClaim(prim.d)({ ...job(), createdAt: new Date() } as OutboxJob).catch((e) => e);
     expect(err).toBeInstanceOf(DeferJobError);
     expect(prim.send).not.toHaveBeenCalled(); // no misleading "ask an admin to link your chat"
-    expect(prim.enqueue).not.toHaveBeenCalled(); // and still never forwarded unclaimed
+    expect(work(prim.enqueue)).toEqual([]); // and still never forwarded unclaimed
   });
 
   // M7: a chat authorized only by the bootstrap allowlist (not a registry agent, not the primary) has
@@ -166,7 +172,7 @@ describe('makeGbClaim', () => {
     const anon = deps({ agents: { findByChatId: vi.fn(async () => undefined) }, agentChatId: '999' /* reply chat 555 != primary */ });
     await makeGbClaim(anon.d)(job());
     expect(anon.claimGuest).not.toHaveBeenCalled();
-    expect(anon.enqueue).not.toHaveBeenCalled();
+    expect(work(anon.enqueue)).toEqual([]);
     expect(anon.send.mock.calls[0]![1]).toMatch(/NOT sent.*couldn't identify you/i);
   });
 
@@ -178,7 +184,7 @@ describe('makeGbClaim', () => {
     anon.d.telegram = { send: anon.send, sendContactRequest };
     await makeGbClaim(anon.d)(job());
     expect(anon.claimGuest).not.toHaveBeenCalled();
-    expect(anon.enqueue).not.toHaveBeenCalled();
+    expect(work(anon.enqueue)).toEqual([]);
     expect(anon.send).not.toHaveBeenCalled();
     expect(sendContactRequest).toHaveBeenCalledTimes(1);
     const [chat, text] = sendContactRequest.mock.calls[0]!;
@@ -205,7 +211,7 @@ describe('makeGbClaim', () => {
     await makeGbClaim(anon.d)(job());
     expect(anon.send).toHaveBeenCalledTimes(1);
     expect(anon.send.mock.calls[0]![1]).toMatch(/NOT sent/);
-    expect(anon.enqueue).not.toHaveBeenCalled();
+    expect(work(anon.enqueue)).toEqual([]);
   });
 
   it('a Telegram incident while offering sign-up propagates (pauses), never silently drops the notice', async () => {

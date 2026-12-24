@@ -186,7 +186,7 @@ export function makeWaSendOutbound(deps: WaSendOutboundDeps): OutboxHandler {
         deps.logger?.warn({ event: 'wa_send_failure_unnotified', conversationId: p.conversationId }, 'no chat to notify about an undelivered reply');
         return;
       }
-      await enqueueNotices(deps.outbox, [{ chatId, text }], { purpose: 'reply_not_sent', keyPrefix: `wasend:${outboundKey}` }, exec);
+      await enqueueNotices(deps.outbox, [{ chatId, text }], { purpose: 'reply_not_sent', keyPrefix: `wasend:${outboundKey}`, conversationId: p.conversationId, logKind: 'notice' }, exec);
     }
   };
 }

@@ -9,6 +9,7 @@ import type { GuidedBoostClient } from '../../guidedboost/client.js';
 import type { OutboxHandler } from '../registry.js';
 import type { TelegramSender } from './relay-to-telegram.js';
 import { resolveReplyingAgentEmail, type AgentEmailResolverDeps } from './resolve-agent-email.js';
+import { withRelayLog } from './gb-relay-log.js';
 
 export interface GbReleaseDeps extends AgentEmailResolverDeps {
   db: Db;
@@ -47,7 +48,9 @@ export interface GbReleasePayload {
 export function makeGbRelease(deps: GbReleaseDeps): OutboxHandler {
   return async (job) => {
     const p = job.payload as GbReleasePayload;
-    const notify = (text: string) => deps.telegram.send(p.replyChatId, text);
+    // Every line sent to the agent is also recorded in GB's relay log (record, never a gate).
+    const notify = (text: string) =>
+      withRelayLog(deps.telegram, deps.outbox, { kind: 'release', conversationId: p.conversationId }).send(p.replyChatId, text);
     const convo = await deps.conversations.getById(p.conversationId);
     if (!convo) throw new Error(`gb_release: conversation ${p.conversationId} not found`);
 
@@ -125,11 +128,16 @@ export function makeGbRelease(deps: GbReleaseDeps): OutboxHandler {
           routingRecipients: res.routing?.recipients ?? null,
         }, exec);
         await enqueueNotices(deps.outbox, [{ chatId: p.replyChatId, text: `✅ Released. ${dest}` }],
-          { purpose: 'release_confirm', keyPrefix: `release:${job.id}:confirm` }, exec);
+          { purpose: 'release_confirm', keyPrefix: `release:${job.id}:confirm`, conversationId: p.conversationId, logKind: 'release' }, exec);
         await enqueueNotices(
           deps.outbox,
-          chats.map((chatId) => ({ chatId, text: `🔄 Guest handed to you — ${p.note}\n📞 ${convo.waPhone}\n#conv:${p.conversationId}` })),
-          { purpose: 'release_handover', keyPrefix: `release:${job.id}:handover` },
+          chats.map((chatId) => ({
+            chatId,
+            text: `🔄 Guest handed to you — ${p.note}\n📞 ${convo.waPhone}\n#conv:${p.conversationId}\nReply to this message to answer the guest (that claims them).`,
+          })),
+          // Replyable (mapped like a card): the recipient claims the guest by answering it — messaging.md
+          // release: "They claim it by answering, like any unassigned guest."
+          { purpose: 'release_handover', keyPrefix: `release:${job.id}:handover`, conversationId: p.conversationId, replyable: true, logKind: 'release' },
           exec,
         );
       });
@@ -143,7 +151,7 @@ export function makeGbRelease(deps: GbReleaseDeps): OutboxHandler {
         `${res.ask.question}` +
         (menu ? `\n\nColleagues:\n${menu}` : '') +
         `\n\nReply to THIS message with the guest's email, a number above, or "unknown".`;
-      const { messageId } = await deps.telegram.send(p.replyChatId, prompt);
+      const { messageId } = await withRelayLog(deps.telegram, deps.outbox, { kind: 'question', conversationId: p.conversationId }).send(p.replyChatId, prompt);
       await deps.relays.insertPendingRelease({
         telegramChatId: p.replyChatId,
         telegramMessageId: String(messageId),

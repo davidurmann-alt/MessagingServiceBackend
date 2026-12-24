@@ -39,7 +39,8 @@ describe('handleTelegramReply — message without a reply target (H1)', () => {
     expect(x.send.mock.calls[0]![1]).not.toMatch(/15559990000|HW|can you check this/);
     expect(mostRecent).not.toHaveBeenCalled(); // the cross-agent lookup is gone
     expect(insertPendingConfirm).not.toHaveBeenCalled();
-    expect(x.enqueue).not.toHaveBeenCalled();
+    // Nothing is queued except the relay-log record of the exchange (no claim, send or release).
+    expect(x.enqueue.mock.calls.map((c) => (c[0] as any).type).filter((t: string) => t !== 'gb_relay_log')).toEqual([]);
   });
 
   it('commands are still routed as commands, not as the instruction', async () => {
@@ -63,7 +64,11 @@ describe('handleTelegramReply commands', () => {
     await handleTelegramReply(x.d, reply('/mine'));
     expect(x.listConversations).toHaveBeenCalledWith({ agentEmail: 'sue@hw.test' });
     expect(x.send.mock.calls[0]![1]).toMatch(/Maya/);
-    expect(x.enqueue).not.toHaveBeenCalled();
+    // Only relay-log records: the agent's command and the bot's answer (messaging.md "The relay log").
+    const jobs = x.enqueue.mock.calls.map((c) => c[0] as any);
+    expect(jobs.every((j) => j.type === 'gb_relay_log')).toBe(true);
+    expect(jobs.map((j) => [j.payload.direction, j.payload.kind]).sort()).toEqual([['from_agent', 'command'], ['to_agent', 'command']]);
+    expect(jobs.find((j) => j.payload.direction === 'from_agent').payload.text).toBe('/mine');
   });
 
   it('/mine with no identifiable agent asks to be linked', async () => {

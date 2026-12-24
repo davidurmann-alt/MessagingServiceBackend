@@ -24,6 +24,7 @@ import type { WaSender } from './outbox/handlers/wa-send-outbound.js';
 import { AgentIdentityResolver, resolveEffectiveChatId } from './guidedboost/agent-identity.js';
 import { createGuidedBoostClient } from './guidedboost/index.js';
 import { registerInboundPipeline, registerOutboundPipeline } from './outbox/handlers/index.js';
+import { enqueueRelayLog } from './outbox/handlers/gb-relay-log.js';
 
 /** Parse a comma-separated chat-id list; trims, drops empties. */
 function parseChatIds(csv: string | undefined): string[] {
@@ -238,7 +239,9 @@ async function main(): Promise<void> {
   // claims only as many jobs as it can start (batch = concurrency), so no claimed job sits waiting
   // while its visibility timeout runs out. One alert throttle across lanes: one alert per incident.
   const alertThrottle = new AlertThrottle(10 * 60_000);
-  const alerter = new TelegramAlerter(telegram, effectiveChatId, logger);
+  // Alerts reach the admin chat directly; each delivered alert is also recorded in GB's relay log.
+  const alerter = new TelegramAlerter(telegram, effectiveChatId, logger, (chatId, messageId, text) =>
+    enqueueRelayLog(outboxRepo, { chatId, direction: 'to_agent', messageId, kind: 'alert', text }));
   const makeWorker = (lane: typeof DELIVERY_LANE | typeof GB_LANE, concurrency: number) =>
     new OutboxWorker({
       repo: outboxRepo,

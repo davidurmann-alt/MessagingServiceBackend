@@ -151,6 +151,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
                 telegram: deps.telegramProvider,
                 gb: deps.gb,
                 ...(deps.agentsRepo ? { agents: deps.agentsRepo } : {}),
+                outbox: deps.outboxRepo,
                 logger: deps.logger,
               },
             }

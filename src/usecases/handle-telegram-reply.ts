@@ -6,6 +6,7 @@ import type { OutboxRepo } from '../outbox/repo.js';
 import { resolveReplyingAgentEmail, type AgentEmailResolverDeps } from '../outbox/handlers/resolve-agent-email.js';
 import type { TelegramProvider } from '../providers/telegram/provider.js';
 import type { TelegramInbound } from '../providers/telegram/types.js';
+import { enqueueRelayLog, withRelayLog } from '../outbox/handlers/gb-relay-log.js';
 
 export interface TelegramReplyDeps {
   provider: Pick<TelegramProvider, 'send'>;
@@ -51,9 +52,29 @@ function formatConversationList(convos: ConversationSummary[], opts: { title: st
   return [`${opts.title} (${convos.length}):`, ...lines].join('\n');
 }
 
+/**
+ * Handle one message from an authorized agent chat. Every line is recorded in GB's relay log
+ * (messaging.md: "every message an agent sends to the bot" and every answer the bot gives): the bot's
+ * answers through a logging sender, and the agent's own line afterwards. A reply to a card is logged
+ * by the reply path itself (with its conversation); the generic line below shares its idempotency key,
+ * so it never duplicates it.
+ */
 export async function handleTelegramReply(deps: TelegramReplyDeps, msg: TelegramInbound): Promise<void> {
   const text = msg.text?.trim();
   if (!text) return;
+  const kind = text.startsWith('/') ? 'command' : msg.replyToMessageId !== undefined ? 'reply' : 'other';
+  try {
+    await handleAuthorizedLine(
+      { ...deps, provider: withRelayLog(deps.provider, deps.outboxRepo, { kind: kind === 'command' ? 'command' : 'notice' }) },
+      msg,
+      text,
+    );
+  } finally {
+    await enqueueRelayLog(deps.outboxRepo, { chatId: msg.chatId, direction: 'from_agent', messageId: msg.messageId, kind, text });
+  }
+}
+
+async function handleAuthorizedLine(deps: TelegramReplyDeps, msg: TelegramInbound, text: string): Promise<void> {
   const chat = String(msg.chatId);
 
   const resolverDeps: AgentEmailResolverDeps = {
@@ -127,12 +148,8 @@ export async function handleTelegramReply(deps: TelegramReplyDeps, msg: Telegram
     });
 
   // Non-blocking: record the agent's line in GB's relay transcript on its own outbox track.
-  const logFromAgent = (conversationId: string) =>
-    deps.outboxRepo.enqueue({
-      type: 'gb_relay_log',
-      idempotencyKey: `relaylog:from:${chat}:${msg.messageId}`,
-      payload: { chatId: chat, direction: 'from_agent', kind: 'reply', providerMessageId: String(msg.messageId), text, conversationId },
-    });
+  const logFromAgent = (conversationId: string, kind: 'reply' | 'command' = 'reply') =>
+    enqueueRelayLog(deps.outboxRepo, { chatId: chat, direction: 'from_agent', messageId: msg.messageId, kind, text, conversationId });
 
   if (msg.replyToMessageId !== undefined) {
     const row = await deps.relaysRepo.findByTelegramMessage(chat, String(msg.replyToMessageId));
@@ -160,13 +177,14 @@ export async function handleTelegramReply(deps: TelegramReplyDeps, msg: Telegram
         await deps.provider.send(msg.chatId, 'Please reply with the guest\'s email, a number from the list, or "unknown".');
         return;
       }
+      await logFromAgent(row.conversationId);
       await enqueueRelease(row.conversationId, note, hint);
       return;
     }
     // `/take [reason]` on a card — take the guest over from another agent (claim with a reason).
     if (TAKE_COMMAND.test(text)) {
       const reason = text.replace(TAKE_COMMAND, '').trim();
-      await logFromAgent(row.conversationId);
+      await logFromAgent(row.conversationId, 'command');
       await enqueue(row.conversationId, text, { mode: 'take', reason });
       return;
     }
@@ -178,7 +196,7 @@ export async function handleTelegramReply(deps: TelegramReplyDeps, msg: Telegram
         await deps.provider.send(msg.chatId, 'Add a note (at least 3 characters): /release <why this guest isn\'t yours>');
         return;
       }
-      await logFromAgent(row.conversationId);
+      await logFromAgent(row.conversationId, 'command');
       await enqueueRelease(row.conversationId, note); // first call -> GB asks whose guest it is
       return;
     }

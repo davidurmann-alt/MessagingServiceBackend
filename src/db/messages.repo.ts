@@ -86,6 +86,24 @@ export class MessagesRepo {
       .where(eq(messages.id, id));
   }
 
+  /**
+   * When an agent last replied to this guest: the newest outbound message that actually went out
+   * (anything but 'failed'), or null. Used to decide whether a guest's message is still unanswered.
+   */
+  async latestAgentReplyAt(conversationId: string): Promise<Date | null> {
+    const [row] = await this.db
+      .select({ at: sql<Date | string | null>`max(${messages.createdAt})` })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.conversationId, conversationId),
+          eq(messages.direction, 'outbound'),
+          sql`${messages.status} <> 'failed'`,
+        ),
+      );
+    return row?.at ? new Date(row.at) : null;
+  }
+
   async getById(id: string): Promise<MessageRow | undefined> {
     const [row] = await this.db.select().from(messages).where(eq(messages.id, id));
     return row;

@@ -21,6 +21,7 @@ import { makeGbRelayLog } from './gb-relay-log.js';
 import { makeGbLinkEmail } from './gb-link-email.js';
 import { makeTelegramEnrich } from './telegram-enrich.js';
 import { makeTelegramNotify } from './telegram-notify.js';
+import { makeUnansweredCheck } from './unanswered-check.js';
 
 export function registerInboundPipeline(
   registry: HandlerRegistry,
@@ -79,7 +80,9 @@ export function registerInboundPipeline(
     makeGbLinkEmail({ db: d.db, outbox: d.outbox, conversations, agents, gb: d.gb, ...(d.logger ? { logger: d.logger } : {}) }),
   );
   // Durable, per-recipient Telegram notices (handovers, link-email, undelivered-reply notices).
-  registry.register('telegram_notify', makeTelegramNotify({ telegram: d.telegram, ...(d.logger ? { logger: d.logger } : {}) }));
+  registry.register('telegram_notify', makeTelegramNotify({ telegram: d.telegram, relays, outbox: d.outbox, ...(d.logger ? { logger: d.logger } : {}) }));
+  // routing.unanswered (cases 4/5): tell the admins once when a guest's message sits unanswered.
+  registry.register('unanswered_check', makeUnansweredCheck({ messages, agents, outbox: d.outbox }));
 }
 
 export function registerOutboundPipeline(
@@ -114,7 +117,7 @@ export function registerOutboundPipeline(
   registry.register(
     'gb_claim',
     makeGbClaim({
-      conversations, gb: d.gb, outbox: d.outbox, telegram: d.telegram, ...resolver,
+      conversations, gb: d.gb, outbox: d.outbox, telegram: d.telegram, relays, ...resolver,
       ...(d.claimMaxAgeMs !== undefined ? { maxAgeMs: d.claimMaxAgeMs } : {}),
     }),
   );
@@ -123,7 +126,7 @@ export function registerOutboundPipeline(
     'gb_release',
     makeGbRelease({ db: d.db, outbox: d.outbox, conversations, relays, agents, gb: d.gb, telegram: d.telegram, ...resolver }),
   );
-  registry.register('telegram_notify', makeTelegramNotify({ telegram: d.telegram, ...(d.logger ? { logger: d.logger } : {}) }));
+  registry.register('telegram_notify', makeTelegramNotify({ telegram: d.telegram, relays, outbox: d.outbox, ...(d.logger ? { logger: d.logger } : {}) }));
   registry.register(
     'wa_send_outbound',
     makeWaSendOutbound({
